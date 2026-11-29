@@ -284,7 +284,6 @@ def perform_restoration(
           * d
       )
     found = ls.search(
-        st.iterate,
         vars(st.data),
         direction,
         fs,

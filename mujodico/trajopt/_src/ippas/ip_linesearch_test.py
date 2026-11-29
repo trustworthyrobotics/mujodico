@@ -173,6 +173,77 @@ class IpLinesearchTest(absltest.TestCase):
     self.assertEqual(float(step.alpha), 1.0)  # The SOC took the full step.
     self.assertLess(float(step.evaluation['objective']), float(data.objective))
 
+  def test_batched_backtracking_matches_scalar_search(self):
+    class Direction:
+
+      def replace_rhs(self, **_):
+        return self
+
+    zero, one = jp.array(0.0), jp.array(1.0)
+    values = dict.fromkeys(('r0', 'r_f', 'r_e', 'r_g', 'r_gf'), zero)
+    # With dphi = 0 the cutoff is gamma_theta * alpha_min_frac = 1/64.
+    options = replace(
+        self.options, max_soc=0, gamma_theta=0.5, alpha_min_frac=1 / 32
+    )
+    state = g.LineSearchState.create(4, one, options)
+    state = state._replace(
+        filter=glob.augment_filter(state.filter, jp.array(0.5), -one, options)
+    )
+
+    def run(violations, skip_first, batch_size):
+      def evaluate(point):
+        # At phi = 0.25, theta = 0.75 fails progress, 0.50 fails the stored
+        # filter, and 0.25 passes both. Index by the number of reductions.
+        reductions = 1 - jp.frexp(point[0])[1]
+        return values | {
+            'r0': violations[reductions], 'objective': jp.array(0.25)
+        }
+
+      return g.search(
+          values,
+          Direction(),
+          state,
+          replace(options, backtracking_batch_size=batch_size),
+          zero,
+          one,
+          zero,
+          lambda d, ap, ad: jp.stack((ap, ad)),
+          evaluate,
+          lambda point, data: (data['objective'], data['r0']),
+          lambda point: jp.all(jp.isfinite(point)),
+          lambda d: (one, jp.array(0.75)),
+          lambda d: (d, jp.asarray(True)),
+          skip_first=skip_first,
+      )
+
+    run = jax.jit(run, static_argnames=('batch_size',))
+    cases = (
+        ('first acceptable', [3, 1, 2, 1, 2, 2, 1], False, 0.5, True, False),
+        ('later batch', [3, 2, 3, 3, 3, 1, 1], False, 1 / 32, True, True),
+        ('cutoff', [3, 3, 3, 3, 3, 3, 1], False, 1 / 32, False, False),
+        ('all rejected', [3, 3, 3, 3, 3, 2, 1], False, 1 / 32, False, True),
+        ('watchdog resume', [1, 3, 1, 1, 3, 3, 1], True, 0.25, True, False),
+    )
+    for name, quarters, skip_first, alpha, accepted, filter_rejected in cases:
+      with self.subTest(name=name):
+        violations = jp.array(quarters) / 4
+        scalar = run(violations, skip_first, 1)
+        batched = run(violations, skip_first, 4)
+        jax.tree.map(np.testing.assert_array_equal, batched, scalar)
+        np.testing.assert_array_equal(batched.search.iterate, [alpha, 0.75])
+        self.assertEqual(float(batched.search.alpha), alpha)
+        self.assertEqual(bool(batched.search.accepted), accepted)
+        self.assertEqual(bool(batched.filter_rejected), filter_rejected)
+        self.assertTrue(bool(batched.backtracked))
+        self.assertFalse(bool(batched.tiny_step))
+        self.assertEqual(int(batched.state.filter.count), 1 + accepted)
+
+  def test_backtracking_batch_size_validation(self):
+    self.assertEqual(self.options.backtracking_batch_size, 4)
+    for size in (0, -1, 1.0, True):
+      with self.assertRaisesRegex(ValueError, 'backtracking_batch_size'):
+        IppasOptions(backtracking_batch_size=size)
+
   def test_switching_and_armijo_near_feasibility(self):
     o = self.options
     f = g.LineSearchState.create(4, jp.array(0.0), o)

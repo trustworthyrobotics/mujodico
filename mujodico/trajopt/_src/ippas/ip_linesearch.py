@@ -13,8 +13,10 @@ Search sequence:
      corrections (SOC). A failed SOC does not replace the original Newton
      direction used for backtracking.
   4. If still rejected, geometrically reduce the original primal step by
-     α_red_factor. Keep its bound-dual step fixed. Stop when the next primal
-     step would be at or below minimum_step(), or cannot decrease further.
+     α_red_factor. Keep its bound-dual step fixed. Evaluate reduced steps in
+     batches and select the first acceptable step in descending order. Stop
+     when the next primal step would be at or below minimum_step(), or cannot
+     decrease further.
 
 Every accepted trial must be finite, keep slacks strictly interior and finite-
 side bound duals positive, and satisfy quaternion validity. A tiny primal
@@ -440,7 +442,6 @@ def find_acceptable_trial_point(
   phi0, theta0 = merit(it, vars(data), mu, bounds, options)
   dphi = directional_derivative(it, data, direction, mu, bounds, options)
   return search(
-      it,
       vars(data),
       direction,
       state,
@@ -501,7 +502,6 @@ class LineSearchResult(NamedTuple, Generic[Point]):
 
 
 def search(
-    it: Point,
     values: dict[str, jax.Array],
     direction: System,
     state: LineSearchState,
@@ -635,34 +635,68 @@ def search(
   )
 
   alpha_min = minimum_step(theta0, dphi, state, options)
+  batch_size = options.backtracking_batch_size
+
+  def eligible_step(alpha, next_alpha) -> jax.Array:
+    return (
+        jp.isfinite(next_alpha)
+        & (next_alpha < alpha)
+        & (next_alpha > alpha_min)
+    )
 
   def backtrack_cond(carry) -> jax.Array:
     candidate, _ = carry
     next_alpha = candidate.alpha * options.alpha_red_factor
-    return (
-        ~candidate.accepted
-        & jp.isfinite(next_alpha)
-        & (next_alpha < candidate.alpha)
-        & (next_alpha > alpha_min)
+    return ~candidate.accepted & eligible_step(candidate.alpha, next_alpha)
+
+  def backtrack_trial(alpha):
+    candidate, _, rejected_by_filter, _ = trial(
+        direction, alpha, max_alpha_dual, alpha
     )
+    return candidate, rejected_by_filter
 
   def backtrack_body(carry):
     previous, any_filter_rejection = carry
     alpha = previous.alpha * options.alpha_red_factor
-    candidate, _, rejected_by_filter, _ = trial(
-        direction, alpha, max_alpha_dual, alpha
+    candidate, rejected_by_filter = backtrack_trial(alpha)
+    return candidate, any_filter_rejection | rejected_by_filter
+
+  def backtrack_batch(carry):
+    previous, any_filter_rejection = carry
+
+    def reduced_step(carry, _):
+      alpha, eligible = carry
+      next_alpha = alpha * options.alpha_red_factor
+      eligible = eligible & eligible_step(alpha, next_alpha)
+      # Repeat the last eligible step to pad the batch at the cutoff.
+      alpha = jp.where(eligible, next_alpha, alpha)
+      return (alpha, eligible), (alpha, eligible)
+
+    _, (alphas, eligible) = jax.lax.scan(
+        reduced_step,
+        (previous.alpha, jp.asarray(True)),
+        None,
+        length=batch_size,
+        unroll=4,  # Generate a default-size batch without a nested loop.
     )
-    return (
-        candidate,
-        any_filter_rejection | rejected_by_filter,
+    candidates, rejected_by_filter = jax.vmap(backtrack_trial)(alphas)
+    indices = jp.arange(batch_size, dtype=jp.int32)
+    first_accepted = jp.min(
+        jp.where(eligible & candidates.accepted, indices, batch_size)
     )
+    last_eligible = jp.max(jp.where(eligible, indices, 0))
+    selected = jp.minimum(first_accepted, last_eligible)
+    # Speculative trials past the selected step do not count as rejections.
+    rejected = jp.any(eligible & (indices <= selected) & rejected_by_filter)
+    candidate = jax.tree.map(lambda x: x[selected], candidates)
+    return candidate, any_filter_rejection | rejected
 
   found, any_filter_rejection = jax.lax.cond(
       corrected.accepted,
       lambda _: (corrected, any_filter_rejection),
       lambda _: jax.lax.while_loop(
           backtrack_cond,
-          backtrack_body,
+          backtrack_body if batch_size == 1 else backtrack_batch,
           (first, any_filter_rejection),
       ),
       None,
