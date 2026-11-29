@@ -89,6 +89,9 @@ class Options:
   # Maximum filter resets; −1 is unlimited and zero disables resets.
   max_filter_resets: int = -1
 
+  # Number of reduced primal steps evaluated together; one uses scalar trials.
+  backtracking_batch_size: int = 4
+
   # Watchdog: zero trigger disables it; trial limit includes rejected trials.
   watchdog_shortened_iter_trigger: int = 10
   watchdog_trial_iter_max: int = 3
@@ -150,7 +153,11 @@ class Options:
   record_intermediates: bool = False
 
   def __post_init__(self) -> None:
-    positive_counts = ('filter_reset_trigger', 'watchdog_trial_iter_max')
+    positive_counts = (
+        'filter_reset_trigger',
+        'watchdog_trial_iter_max',
+        'backtracking_batch_size',
+    )
     nonnegative_reals = (
         'kappa_d',
         'bound_relax_factor',
