@@ -3,10 +3,10 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name="mujodico"
-version = "4.0.1"
+name="mujoco-mjx"
+version = "4.1.0"
 authors = [
-    {name = "Wei-Chen Li", email = "williamrob104@gmail.com"},
+    {name = "Wei-Chen Li", email = "wli777@gatech.edu"},
 ]
 description = "Multi-Joint dynamics with Differentiable Contact"
 readme = {file = "README.md", content-type = "text/markdown"}
@@ -30,14 +30,14 @@ dependencies = [
     "etils[epath]",
     "jax",
     "jaxlib",
-    "mujoco-core[rendering]>=4.0.1.dev0",
+    "mujoco-core[rendering]>=4.1.0.dev0",
     "scipy",
     "trimesh",
 ]
 
 [project.optional-dependencies]
 warp = [
-    "warp-lang==1.18.0",
+    "warp-lang==1.19.0",
 ]
 dev = [
     "isort",
