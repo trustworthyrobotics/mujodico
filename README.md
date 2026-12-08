@@ -72,13 +72,7 @@ A value of κ can be interpreted as applying a force of κ newtons over a distan
 ### Examples
 
 ```sh
-python -m mujodico.examples --method IppasLiftedMultipleShooting --task AllegroBall --tests 10
-```
-
-For more options, see
-
-```sh
-python -m mujodico.examples --help
+python -m mujodico.examples.trajopt --method IppasLiftedMultipleShooting --task AllegroBall --tests 10
 ```
 
 ## Versioning
