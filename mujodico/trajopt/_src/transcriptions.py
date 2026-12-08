@@ -12,11 +12,18 @@ from mujodico.trajopt._src.types import Bounds, LocalComplementarityConstraint
 import numpy as np
 
 
-def _disable_control_clipping(model: mjx.Model) -> mjx.Model:
-  """Control clipping is disabled to avoid the plant saturating controls.
-  It is up to the optimizer to enforce control bounds explicitly."""
+def _disable_bounds(model: mjx.Model) -> mjx.Model:
+  """Joint limit and control clipping are disabled to avoid the plant
+  from saturating state or control.
+  It is up to the optimizer to enforce state and control bounds explicitly.
+  """
+  # TODO(wei-chen): Handle EQUALITY and FRICTIONLOSS constraint.
   return model.tree_replace({
-      'opt.disableflags': model.opt.disableflags | mjx.DisableBit.CLAMPCTRL
+      'opt.disableflags': (
+          model.opt.disableflags
+          | mjx.DisableBit.LIMIT
+          | mjx.DisableBit.CLAMPCTRL
+      )
   })
 
 
@@ -117,7 +124,7 @@ def shooting_transcription(
     dynamics: ``dynamics(x, u, x_next=None)`` returns the predicted next state.
       When supplied, ``x_next`` seeds the contact solve with its velocity.
   """
-  smooth_model = _disable_control_clipping(model)
+  smooth_model = _disable_bounds(model)
   with jax.enable_x64(False) if mjx_float32 else nullcontext():
     if mjx_float32:
       smooth_model = _float32_model(smooth_model)
@@ -192,7 +199,7 @@ def lifted_shooting_transcription(
     stage_inequality: constraint ``stage_inequality(x, w) ≥ 0``.
     w_bounds: pair of lower and upper bounds for ``w``.
   """
-  model = _disable_control_clipping(model)
+  model = _disable_bounds(model)
   with jax.enable_x64(False) if mjx_float32 else nullcontext():
     if mjx_float32:
       model = _float32_model(model)
@@ -298,7 +305,7 @@ def contact_implicit_transcription(
     local_complementarity: local complementarity constraints.
     w_bounds: pair of lower and upper bounds for ``w``.
   """
-  model = _disable_control_clipping(model)
+  model = _disable_bounds(model)
   contact_approx = support.contact_approx(model)
   if contact_approx not in (
       support.ContactApproxType.CONIC,
