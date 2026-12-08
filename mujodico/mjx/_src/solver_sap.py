@@ -33,7 +33,6 @@ from jax import numpy as jp
 from mujodico.mjx._src import collision_driver
 from mujodico.mjx._src import constraint
 from mujodico.mjx._src import derivative
-from mujodico.mjx._src import small_la
 from mujodico.mjx._src import solver_sap_util
 from mujodico.mjx._src import support
 # pylint: disable=g-importing-member
@@ -435,7 +434,7 @@ class Context(PyTreeNode):
   def create(cls, m: Model, d: Data) -> 'Context':
     qM, qM_qvel_smooth = cls._linearize_unconstrained_dynamics(m, d)
 
-    cho_qM = small_la.cho_factor(qM)
+    cho_qM = jax.scipy.linalg.cho_factor(qM)
 
     sap_constraints, efc_masks = cls._build_constraints(m, d, cho_qM)
 
@@ -443,7 +442,7 @@ class Context(PyTreeNode):
     qvel_init = (
       d.qvel + m.opt.timestep * d.qacc_warmstart
       if warm_start
-      else small_la.cho_solve(cho_qM, qM_qvel_smooth)
+      else jax.scipy.linalg.cho_solve(cho_qM, qM_qvel_smooth)
     )
 
     ctx = Context(
@@ -471,7 +470,7 @@ class Context(PyTreeNode):
     if m.opt.integrator == IntegratorType.IMPLICITFAST:
       qM -= derivative.deriv_smooth_vel(m, d) * dt
 
-    qM_qvel_smooth = small_la.mv(qM, d.qvel) + d.qfrc_smooth * dt
+    qM_qvel_smooth = qM @ d.qvel + d.qfrc_smooth * dt
 
     return qM, qM_qvel_smooth
 
@@ -494,7 +493,7 @@ class Context(PyTreeNode):
       efc_masks.append(mask)
 
       Jc = d._impl.efc_J[mask]
-      delassus = small_la.mm(Jc, small_la.cho_solve(cho_qM, Jc.T))
+      delassus = Jc @ jax.scipy.linalg.cho_solve(cho_qM, Jc.T)
 
       sap_constraints.append(
         SapFixedConstraint(
@@ -513,7 +512,7 @@ class Context(PyTreeNode):
       efc_masks.append(mask)
 
       Jc = d._impl.efc_J[mask]
-      delassus = small_la.mm(Jc, small_la.cho_solve(cho_qM, Jc.T))
+      delassus = Jc @ jax.scipy.linalg.cho_solve(cho_qM, Jc.T)
 
       sap_constraints.append(
         SapLimitConstraint(
@@ -600,7 +599,7 @@ class Context(PyTreeNode):
         sap_constraints.append(
           SapKelvinVoigtFrictionalContactConstraint(
             phi0=d._impl.efc_pos[efc_address],
-            vn0=jp.sum(d._impl.efc_J[efc_address] * d.qvel),
+            vn0=d._impl.efc_J[efc_address] @ d.qvel,
             stiffness=d._impl.efc_k[efc_address] * _STIFFNESS_SCALE,
             dissipation_time_scale=d._impl.efc_b[efc_address] / jp.maximum(d._impl.efc_k[efc_address], 1e-8),
             friction=d._impl.contact.friction[k][:dim-1],
@@ -624,7 +623,7 @@ class Context(PyTreeNode):
         sap_constraints.append(
           SapHuntCrossleyFrictionalContactConstraint(
             phi0=d._impl.efc_pos[efc_address],
-            vn0=jp.sum(d._impl.efc_J[efc_address] * d.qvel),
+            vn0=d._impl.efc_J[efc_address] @ d.qvel,
             stiffness=d._impl.efc_k[efc_address] * _STIFFNESS_SCALE,
             hunt_crossley_damping=d._impl.efc_b[efc_address] * _HUNT_CROSSLEY_DAMPING_SCALE,
             friction=d._impl.contact.friction[k][:dim-1],
@@ -645,7 +644,7 @@ def _calc_constraint_impulse(ctx: Context) -> jax.Array:
 
   for efc_mask, sap_constraint in zip(ctx.efc_masks, ctx.sap_constraints):
     Jc = ctx.efc_J[efc_mask]
-    vc = small_la.mv(Jc, qvel)
+    vc = Jc @ qvel
     efc_impulse = efc_impulse.at[efc_mask].set(sap_constraint.calc_impulse(vc))
 
   return efc_impulse
@@ -653,14 +652,14 @@ def _calc_constraint_impulse(ctx: Context) -> jax.Array:
 
 def _calc_cost_gradient(ctx: Context) -> jax.Array:
   qvel = ctx.qvel
-  grad = small_la.mv(ctx.qM, qvel) - ctx.qM_qvel_smooth
+  grad = ctx.qM @ qvel - ctx.qM_qvel_smooth
 
   for efc_mask, sap_constraint in zip(ctx.efc_masks, ctx.sap_constraints):
     Jc = ctx.efc_J[efc_mask]
-    vc = small_la.mv(Jc, qvel)
+    vc = Jc @ qvel
 
     cost_grad = -sap_constraint.calc_impulse(vc)
-    grad += small_la.mtv(Jc, cost_grad)
+    grad += Jc.T @ cost_grad
 
   return grad
 
@@ -671,13 +670,13 @@ def _calc_cost_hessian(ctx: Context) -> jax.Array:
 
   for efc_mask, sap_constraint in zip(ctx.efc_masks, ctx.sap_constraints):
     Jc = ctx.efc_J[efc_mask]
-    vc = small_la.mv(Jc, qvel)
+    vc = Jc @ qvel
 
     cost_hess = -sap_constraint.calc_impulse_grad(vc)
     if cost_hess.ndim == 1:
-      hess += small_la.mm(Jc.T, cost_hess[:, None] * Jc)
+      hess += Jc.T @ (cost_hess[:, None] * Jc)
     else:
-      hess += small_la.mm(Jc.T, small_la.mm(cost_hess, Jc))
+      hess += Jc.T @ cost_hess @ Jc
 
   return hess
 
@@ -686,8 +685,8 @@ def _calc_step_direction(ctx: Context) -> Context:
   g = _calc_cost_gradient(ctx)
   H = _calc_cost_hessian(ctx)
 
-  choH = small_la.cho_factor(H)
-  delta_qvel = small_la.cho_solve(choH, -g)
+  choH = jax.scipy.linalg.cho_factor(H)
+  delta_qvel = jax.scipy.linalg.cho_solve(choH, -g)
 
   return ctx.replace(delta_qvel=delta_qvel)
 
@@ -700,28 +699,25 @@ def _eval_line_search_derivatives(
   qvel = ctx.qvel
 
   delta_qvel = ctx.delta_qvel
-  delta_p = small_la.mv(ctx.qM, delta_qvel)
+  delta_p = ctx.qM @ delta_qvel
 
-  dell_dalpha = (
-      jp.sum(delta_p * (qvel + alpha * delta_qvel))
-      - jp.sum(delta_qvel * ctx.qM_qvel_smooth)
-  )
+  dell_dalpha = delta_p.dot(qvel + alpha * delta_qvel) - delta_qvel.dot(ctx.qM_qvel_smooth)
 
-  d2ell_dalpha2 = jp.sum(delta_qvel * delta_p)
+  d2ell_dalpha2 = delta_qvel.dot(delta_p)
 
   for efc_mask, sap_constraint in zip(ctx.efc_masks, ctx.sap_constraints):
     Jc = ctx.efc_J[efc_mask]
-    vc = small_la.mv(Jc, qvel + alpha * delta_qvel)
-    delta_vc = small_la.mv(Jc, delta_qvel)
+    vc = Jc @ (qvel + alpha * delta_qvel)
+    delta_vc = Jc @ delta_qvel
 
     cost_grad = -sap_constraint.calc_impulse(vc)
-    dell_dalpha += jp.sum(delta_vc * cost_grad)
+    dell_dalpha += delta_vc.dot(cost_grad)
 
     cost_hess = -sap_constraint.calc_impulse_grad(vc)
     if cost_hess.ndim == 1:
-      d2ell_dalpha2 += jp.sum(delta_vc * (cost_hess * delta_vc))
+      d2ell_dalpha2 += delta_vc.dot(cost_hess * delta_vc)
     else:
-      d2ell_dalpha2 += jp.sum(delta_vc * small_la.mv(cost_hess, delta_vc))
+      d2ell_dalpha2 += delta_vc.dot(cost_hess @ delta_vc)
 
   return dell_dalpha, d2ell_dalpha2
 
@@ -908,9 +904,9 @@ def _solve_jvp(
   _, df = jax.jvp(f, primals, tangents)
 
   H = _calc_cost_hessian(ctx)
-  choH = small_la.cho_factor(H)
+  choH = jax.scipy.linalg.cho_factor(H)
 
-  dqvel = small_la.cho_solve(choH, -df)
+  dqvel = jax.scipy.linalg.cho_solve(choH, -df)
 
   return qvel, dqvel
 
@@ -937,7 +933,7 @@ def solve(m: Model, d: Data) -> Data:
 
   qacc = (ctx.qvel - d.qvel) / dt
   efc_force = _calc_constraint_impulse(ctx) / dt
-  qfrc_constraint = small_la.mtv(ctx.efc_J, efc_force)
+  qfrc_constraint = ctx.efc_J.T @ efc_force
 
   d = d.tree_replace({
       'qacc': qacc,
