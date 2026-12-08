@@ -33,9 +33,11 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType
 from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
 from mujoco.mjx.third_party.mujoco_warp._src.types import ObjType
+from mujoco.mjx.third_party.mujoco_warp._src.types import TendonType
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat43
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat63
 from mujoco.mjx.third_party.mujoco_warp._src.types import mat66
+from mujoco.mjx.third_party.mujoco_warp._src.types import vec5
 from mujoco.mjx.third_party.mujoco_warp._src.types import vec6
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import cache_kernel
 from mujoco.mjx.third_party.mujoco_warp._src.warp_util import event_scope
@@ -80,6 +82,14 @@ def ellipsoid_max_moment(size: wp.vec3, dir: int) -> float:
   d1 = size[(dir + 1) % 3]
   d2 = size[(dir + 2) % 3]
   return wp.static(8.0 / 15.0 * wp.pi) * d0 * _pow4(wp.max(d1, d2))
+
+
+@wp.func
+def flex_bend_convex(flex_bending: wp.array[float], bend_offset: int) -> bool:
+  """Whether the edge bending stencil is convex: trace(s * c * c') >= 0."""
+  trace = flex_bending[bend_offset] + flex_bending[bend_offset + 5]
+  trace += flex_bending[bend_offset + 10] + flex_bending[bend_offset + 15]
+  return trace >= 0.0
 
 
 @wp.kernel
@@ -231,14 +241,16 @@ def _spring_damper_dof_passive(
 
 
 @cache_kernel
-def _spring_damper_tendon_passive(deterministic: bool = False):
+def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = 2 * max_ten_J_rownnz
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
     tendon_plasticadr: wp.array[int],
     ten_J_rownnz: wp.array[int],
@@ -266,49 +278,64 @@ def _spring_damper_tendon_passive(deterministic: bool = False):
     qfrc_spring_out: wp.array2d[float],
     qfrc_damper_out: wp.array2d[float],
   ):
-    worldid, tenid, dofid_sparse = wp.tid()
+    worldid, tenid = wp.tid()
 
-    stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
-    spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
-    damping, dpoly = util_misc.tendon_damping_total(
-      tendon_actuatorid,
-      tendon_damping,
-      tendon_dampingpoly,
-      actuator_trntype,
-      actuator_trnid,
-      actuator_damping,
-      actuator_dampingpoly,
-      actuator_gear,
-      worldid,
-      tenid,
-    )
+    has_stiffness = False
+    stiffness = float(0.0)
+    spoly = wp.vec2(0.0)
+    if not dsbl_spring:
+      stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
+      spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
+      has_stiffness = stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0
 
-    has_stiffness = (stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0) and not dsbl_spring
-    has_damping = (damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0) and not dsbl_damper
+    has_damping = False
+    damping = float(0.0)
+    dpoly = wp.vec2(0.0)
+    if not dsbl_damper:
+      damping, dpoly = util_misc.tendon_damping_total(
+        tendon_actuatorid,
+        tendon_damping,
+        tendon_dampingpoly,
+        actuator_trntype,
+        actuator_trnid,
+        actuator_damping,
+        actuator_dampingpoly,
+        actuator_gear,
+        worldid,
+        tenid,
+      )
+      has_damping = damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0
 
     if not has_stiffness and not has_damping:
       return
 
-    rownnz = ten_J_rownnz[tenid]
-    if dofid_sparse >= rownnz:
-      return
-    rowadr = ten_J_rowadr[tenid]
-    sparseid = rowadr + dofid_sparse
-    J = ten_J_in[worldid, sparseid]
-    dofid = ten_J_colind[sparseid]
+    length = ten_length_in[worldid, tenid]
+    v = ten_velocity_in[worldid, tenid]
+    padr = tendon_plasticadr[tenid]
+    if padr >= 0:
+      lower = plastic_in[worldid, padr + 0]
+      upper = plastic_in[worldid, padr + 1]
+    else:
+      lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
+      lower = lengthspring[0]
+      upper = lengthspring[1]
+
+    frc_spring = float(0.0)
+    frc_damper = float(0.0)
+
+    # cable: pull-only spring-damper
+    if tendon_type[tenid] == TendonType.SPATIAL and lower == 0.0 and upper > 0.0:
+      if has_stiffness:
+        _is_cable, _frc, cable_spring, cable_damper, _dTdx, _dTdv = util_misc.tendon_cable(
+          TendonType.SPATIAL, lower, upper, length, v, stiffness, spoly, damping, dpoly, dsbl_spring, dsbl_damper
+        )
+        frc_spring = cable_spring
+        frc_damper = cable_damper
+      has_stiffness = False
+      has_damping = False
 
     if has_stiffness:
       # compute spring force along tendon
-      length = ten_length_in[worldid, tenid]
-      padr = tendon_plasticadr[tenid]
-      if padr >= 0:
-        lower = plastic_in[worldid, padr + 0]
-        upper = plastic_in[worldid, padr + 1]
-      else:
-        lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
-        lower = lengthspring[0]
-        upper = lengthspring[1]
-
       x = wp.where(
         length > upper,
         length - upper,
@@ -316,16 +343,26 @@ def _spring_damper_tendon_passive(deterministic: bool = False):
       )
       frc_spring = -x * util_misc._poly_force(stiffness, spoly, x, 0)
 
-      # transform to joint torque
-      wp.atomic_add(qfrc_spring_out[worldid], dofid, J * frc_spring)
-
     if has_damping:
       # compute damper force along tendon
-      v = ten_velocity_in[worldid, tenid]
       frc_damper = -v * util_misc._poly_force(damping, dpoly, v, 1)
 
-      # transform to joint torque
-      wp.atomic_add(qfrc_damper_out[worldid], dofid, J * frc_damper)
+    if frc_spring == 0.0 and frc_damper == 0.0:
+      return
+
+    # scatter tendon spring and damper forces to joint torques
+    rownnz = ten_J_rownnz[tenid]
+    rowadr = ten_J_rowadr[tenid]
+    for dofid_sparse in range(rownnz):
+      sparseid = rowadr + dofid_sparse
+      J = ten_J_in[worldid, sparseid]
+      if J == 0.0:
+        continue
+      dofid = ten_J_colind[sparseid]
+      if frc_spring != 0.0:
+        wp.atomic_add(qfrc_spring_out[worldid], dofid, J * frc_spring)
+      if frc_damper != 0.0:
+        wp.atomic_add(qfrc_damper_out[worldid], dofid, J * frc_damper)
 
   return kernel
 
@@ -405,35 +442,33 @@ def _spring_damper_flexedge_passive(nv: int, deterministic: bool = False):
   return kernel
 
 
-@cache_kernel
-def _gravity_force(deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+@wp.kernel
+def _gravity_force(
+  # Model:
+  opt_gravity: wp.array[wp.vec3],
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_gravcomp: wp.array2d[float],
+  dof_bodyid: wp.array[int],
+  body_subtreenum: wp.array[int],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # Data out:
+  qfrc_gravcomp_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    opt_gravity: wp.array[wp.vec3],
-    body_parentid: wp.array[int],
-    body_rootid: wp.array[int],
-    body_mass: wp.array2d[float],
-    body_gravcomp: wp.array2d[float],
-    dof_bodyid: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
-    # Data in:
-    xipos_in: wp.array2d[wp.vec3],
-    subtree_com_in: wp.array2d[wp.vec3],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    # Data out:
-    qfrc_gravcomp_out: wp.array2d[float],
-  ):
-    worldid, bodyid, dofid = wp.tid()
-    bodyid += 1  # skip world body
+  # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
+  dofbodyid = dof_bodyid[dofid]
+  qfrc = float(0.0)
+  for bodyid in range(dofbodyid, dofbodyid + body_subtreenum[dofbodyid]):
     gravcomp = body_gravcomp[worldid % body_gravcomp.shape[0], bodyid]
-    gravity = opt_gravity[worldid % opt_gravity.shape[0]]
-
-    if gravcomp:
+    if gravcomp != 0.0:
       force = -gravity * body_mass[worldid % body_mass.shape[0], bodyid] * gravcomp
       pos = xipos_in[worldid, bodyid]
       jac, _ = support.jac_dof(
@@ -448,10 +483,9 @@ def _gravity_force(deterministic: bool = False):
         dofid,
         worldid,
       )
+      qfrc += wp.dot(jac, force)
 
-      wp.atomic_add(qfrc_gravcomp_out[worldid], dofid, wp.dot(jac, force))
-
-  return kernel
+  qfrc_gravcomp_out[worldid, dofid] = qfrc
 
 
 @wp.kernel
@@ -471,9 +505,9 @@ def _fluid_force(
   body_fluid_ellipsoid: wp.array[bool],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
-  ximat_in: wp.array2d[wp.mat33],
+  xiquat_in: wp.array2d[wp.quat],
   geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xmat_in: wp.array2d[wp.mat33],
+  geom_xquat_in: wp.array2d[wp.quat],
   subtree_com_in: wp.array2d[wp.vec3],
   cvel_in: wp.array2d[wp.spatial_vector],
   # Out:
@@ -499,7 +533,7 @@ def _fluid_force(
 
   # Body kinematics
   xipos = xipos_in[worldid, bodyid]
-  rot = ximat_in[worldid, bodyid]
+  rot = math.quat_to_mat(xiquat_in[worldid, bodyid])
   rotT = wp.transpose(rot)
   cvel = cvel_in[worldid, bodyid]
   ang_global = wp.spatial_top(cvel)
@@ -522,7 +556,7 @@ def _fluid_force(
 
       size = geom_size[worldid % geom_size.shape[0], geomid]
       semiaxes = geom_semiaxes(size, geom_type[geomid])
-      geom_rot = geom_xmat_in[worldid, geomid]
+      geom_rot = math.quat_to_mat(geom_xquat_in[worldid, geomid])
       geom_rotT = wp.transpose(geom_rot)
       geom_pos = geom_xpos_in[worldid, geomid]
 
@@ -707,9 +741,9 @@ def _fluid(m: Model, d: Data):
       m.geom_fluid,
       m.body_fluid_ellipsoid,
       d.xipos,
-      d.ximat,
+      d.xiquat,
       d.geom_xpos,
-      d.geom_xmat,
+      d.geom_xquat,
       d.subtree_com,
       d.cvel,
     ],
@@ -1979,7 +2013,7 @@ def _eval_rod_chains(
   # Data in:
   qpos_in: wp.array2d[float],
   plastic_in: wp.array2d[float],
-  xmat_in: wp.array2d[wp.mat33],
+  xquat_in: wp.array2d[wp.quat],
   flexvert_xpos_in: wp.array2d[wp.vec3],
   flex_rod_chain_valid_in: wp.array2d[bool],
   flex_rod_ref_ok_in: wp.array2d[bool],
@@ -2010,7 +2044,7 @@ def _eval_rod_chains(
   z3 = wp.vec3(0.0)
   flex_rod_chain_ok_out[worldid, f] = False
   flex_rod_end_torque_out[worldid, f] = wp.spatial_vector(z3, z3)
-  if wp.static(ROD_HINGE_SIZE != 10) or not flex_rod_is_chain[f] or not flex_rod_ref_ok_in[worldid, f]:
+  if not flex_rod_is_chain[f] or not flex_rod_ref_ok_in[worldid, f]:
     return
 
   bendingadr = flex_bendingadr[f]
@@ -2037,7 +2071,7 @@ def _eval_rod_chains(
     flex_rod_edgenum,
     flex_rodedge_vert,
     plastic_in,
-    xmat_in,
+    xquat_in,
     flexvert_xpos_in,
     flex_rod_frame0_loc_in,
     flex_rod_frame0_ref_in,
@@ -2063,7 +2097,7 @@ def _eval_rod_chains(
       flex_rod_edgenum,
       flex_rodedge_vert,
       plastic_in,
-      xmat_in,
+      xquat_in,
       flexvert_xpos_in,
       flex_rod_frame0_loc_in,
       flex_rod_frame0_ref_in,
@@ -2107,7 +2141,7 @@ def _eval_rod_chains(
     flex_rod_edgenum,
     flex_rodedge_vert,
     plastic_in,
-    xmat_in,
+    xquat_in,
     flexvert_xpos_in,
     flex_rod_frame0_loc_in,
     flex_rod_frame0_ref_in,
@@ -2138,7 +2172,7 @@ def _eval_rod_chains(
       flex_rod_edgenum,
       flex_rodedge_vert,
       plastic_in,
-      xmat_in,
+      xquat_in,
       flexvert_xpos_in,
       flex_rod_frame0_loc_in,
       flex_rod_frame0_ref_in,
@@ -2300,7 +2334,7 @@ def eval_rod_chains(m: Model, d: Data):
       m.flex_rodedge_jnt,
       d.qpos,
       d.plastic,
-      d.xmat,
+      d.xquat,
       d.flexvert_xpos,
       d.flex_rod_chain_valid,
       d.flex_rod_ref_ok,
@@ -2349,15 +2383,9 @@ def rod_stencil(
   x1 = flexvert_xpos_in[worldid, v1]
   x2 = flexvert_xpos_in[worldid, v2]
 
-  # straight hinges only: [v0, v1, v2, k]
-  if wp.static(ROD_HINGE_SIZE == 4):
-    v3 = -1
-    k = flex_bending[adr + 3]
-    kb0 = 0.0
-  else:
-    v3 = int(flex_bending[adr + 3])
-    k = flex_bending[adr + 4]
-    kb0 = flex_bending[adr + 6]
+  v3 = int(flex_bending[adr + 3])
+  k = flex_bending[adr + 4]
+  kb0 = flex_bending[adr + 6]
 
   if v3 < 0:
     ok, kb, A0, A1 = _rod_hinge(x0, x1, x2)
@@ -2693,7 +2721,7 @@ def _flex_hessian_elem(deterministic: bool = False):
     ebase = flex_edgeadr[f]
     ee_base = flex_elemedgeadr[f] + local_elemid * nedge
     stiffness_adr = flex_stiffnessadr[f] + local_elemid * (FLEX_STIFFNESS_3D if dim == 3 else 21)
-    snh = wp.static(FLEX_STIFFNESS_3D == 24) and dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
+    snh = dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
     padr = flex_plasticadr[f] + local_elemid * nedge if (flex_plasticmode[f] & 2) != 0 else -1
 
     elem_verts = wp.vec4i(-1, -1, -1, -1)
@@ -2937,7 +2965,7 @@ def _flex_stretch_mul_scale(
   if flex_stiffness[stiffness_adr] == 0.0:
     return 0.0
   if snh_only:
-    if not wp.static(FLEX_STIFFNESS_3D == 24) or flex_dim[f] != 3 or flex_stiffness[stiffness_adr + 21] == 0.0:
+    if flex_dim[f] != 3 or flex_stiffness[stiffness_adr + 21] == 0.0:
       return 0.0
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
   if use_timestep:
@@ -2946,7 +2974,7 @@ def _flex_stretch_mul_scale(
     else:
       s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else s1_in * timestep * timestep
     s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else s2_in * timestep
-    return s1 + s2 * flex_damping[f]
+    return s1 + s2 * wp.max(0.0, flex_damping[f])
   if s1_in == 0.0 and timestep <= 0.0:
     return 0.0
   return s1_in + s2_in * flex_damping[f]
@@ -3271,7 +3299,7 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
       else:
         s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else s1_in * timestep * timestep
       s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else s2_in * timestep
-      scale = s1 + s2 * flex_damping[f]
+      scale = s1 + s2 * wp.max(0.0, flex_damping[f])
     else:
       scale = s1_in + s2_in * flex_damping[f]
     if scale == 0.0:
@@ -3284,6 +3312,9 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
     vbase = flex_vertadr[f]
     local_edgeid = edgeid - flex_edgeadr[f]
     bend_offset = bendingadr + 17 * local_edgeid
+    # keep only convex stencils so the metric stays SPD
+    if not flex_bend_convex(flex_bending, bend_offset):
+      return
     verts = wp.vec4i(edge[0], edge[1], flap[0], flap[1])
 
     wvec = mat43()
@@ -3444,10 +3475,12 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
       else:
         s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else s1_in * timestep * timestep
       s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else s2_in * timestep
+      damping = wp.max(0.0, flex_damping[f])
     else:
       s1 = s1_in
       s2 = s2_in
-    sd = s2 * flex_damping[f]
+      damping = flex_damping[f]
+    sd = s2 * damping
     if s1 == 0.0 and sd == 0.0:
       return
 
@@ -3486,7 +3519,7 @@ def _flex_rod_mul(check_skip: bool, nv: int, deterministic: bool = False):
 
     j_psi = mat43()
     dot_psi = float(0.0)
-    if wp.static(ROD_HINGE_SIZE == 10) and verts[3] < 0 and ok_chain:
+    if verts[3] < 0 and ok_chain:
       wt = (s1 + sd) * 2.0 * flex_bending[adr + 8]
       if wt > 0.0:
         x0 = flexvert_xpos_in[worldid, verts[0]]
@@ -3589,6 +3622,7 @@ def _flex_elasticity(deterministic: bool = False):
     # Model:
     opt_timestep: wp.array[float],
     flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_edgeadr: wp.array[int],
     flex_elemadr: wp.array[int],
@@ -3621,6 +3655,11 @@ def _flex_elasticity(deterministic: bool = False):
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
     f = flex_elemflexid[elemid]
+
+    # interpolated flexes store stiffness per cell, not per element
+    if flex_interp[f] != 0:
+      return
+
     local_elemid = elemid - flex_elemadr[f]
 
     stiffness_adr_base = flex_stiffnessadr[f]
@@ -3641,7 +3680,7 @@ def _flex_elasticity(deterministic: bool = False):
     nedge = 3 if dim == 2 else 6
 
     stiffness_adr = stiffness_adr_base + local_elemid * (FLEX_STIFFNESS_3D if dim == 3 else 21)
-    snh = wp.static(FLEX_STIFFNESS_3D == 24) and dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
+    snh = dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
     if snh and dsbl_spring:
       return
 
@@ -3878,7 +3917,7 @@ def _flex_rod_bending(nv: int, deterministic: bool = False):
         udot += rod_stencil_jacobian(J0, J1, J2, J3, i) * vel_i
       wd = Wd * udot
 
-      if wp.static(ROD_HINGE_SIZE == 10) and verts[3] < 0 and ok_chain:
+      if verts[3] < 0 and ok_chain:
         kt = flex_bending[adr + 8]
         jnt0 = flex_rodedge_jnt[eadr + h_idx]
         jnt1 = flex_rodedge_jnt[eadr + h_idx + 1]
@@ -4628,6 +4667,9 @@ def _flex_participant_mass(
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
@@ -4639,6 +4681,7 @@ def _flex_participant_mass(
   M_in: wp.array2d[float],
   # In:
   worldid: int,
+  geom_id: int,
   flex_id: int,
   elem_id: int,
   vert_id: int,
@@ -4680,6 +4723,14 @@ def _flex_participant_mass(
         )
         if mv > 0.0 and (mmin == 0.0 or mv < mmin):
           mmin = mv
+  elif geom_id >= 0:
+    b = geom_bodyid[geom_id]
+    bw = body_weldid[b]
+    if body_dofnum[bw] > 0:
+      invw = body_invweight0[worldid % body_invweight0.shape[0], b][0]
+      mb = 1.0 / invw if invw > 0.0 else body_subtreemass[worldid % body_subtreemass.shape[0], bw]
+      if mb > 0.0 and (mmin == 0.0 or mb < mmin):
+        mmin = mb
   return mmin
 
 
@@ -4689,6 +4740,9 @@ def _flex_contact_stiffness(
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
@@ -4700,6 +4754,8 @@ def _flex_contact_stiffness(
   M_in: wp.array2d[float],
   # In:
   worldid: int,
+  geom0: int,
+  geom1: int,
   flex0: int,
   flex1: int,
   elem0: int,
@@ -4711,6 +4767,9 @@ def _flex_contact_stiffness(
     body_weldid,
     body_dofnum,
     body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemdataadr,
@@ -4720,6 +4779,7 @@ def _flex_contact_stiffness(
     M_rowadr,
     M_in,
     worldid,
+    geom0,
     flex0,
     elem0,
     vert0,
@@ -4729,6 +4789,9 @@ def _flex_contact_stiffness(
     body_weldid,
     body_dofnum,
     body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemdataadr,
@@ -4738,13 +4801,14 @@ def _flex_contact_stiffness(
     M_rowadr,
     M_in,
     worldid,
+    geom1,
     flex1,
     elem1,
     vert1,
     mmin,
   )
   # 5.0e7 is mjFLEXCONTACT_OMEGA2: squared natural frequency of the passive flex contact law,
-  # scaling the minimum nonzero participant vertex mass to form the pair stiffness.
+  # scaling the minimum nonzero participant mass to form the pair stiffness.
   return 5.0e7 * mmin
 
 
@@ -4752,37 +4816,135 @@ def _flex_contact_stiffness(
 def _add_con_dof(
   # In:
   max_dof: int,
-  cid: int,
+  r0: int,
+  want_tangent: bool,
   dof: int,
-  val: float,
+  v0: float,
+  v1: float,
+  v2: float,
   nnz: int,
   # Out:
   efm_con_dof_out: wp.array2d[int],
   efm_con_val_out: wp.array2d[float],
 ) -> int:
   for idx in range(nnz):
-    if efm_con_dof_out[cid, idx] == dof:
-      efm_con_val_out[cid, idx] += val
+    if efm_con_dof_out[r0, idx] == dof:
+      efm_con_val_out[r0, idx] += v0
+      if want_tangent:
+        efm_con_val_out[r0 + 1, idx] += v1
+        efm_con_val_out[r0 + 2, idx] += v2
       return nnz
   if nnz >= max_dof:
     wp.printf("Warning: efm_con_max_dof overflow (%d >= %d)\n", nnz, max_dof)
     return nnz
-  efm_con_dof_out[cid, nnz] = dof
-  efm_con_val_out[cid, nnz] = val
+  efm_con_dof_out[r0, nnz] = dof
+  efm_con_val_out[r0, nnz] = v0
+  if want_tangent:
+    efm_con_dof_out[r0 + 1, nnz] = dof
+    efm_con_val_out[r0 + 1, nnz] = v1
+    efm_con_dof_out[r0 + 2, nnz] = dof
+    efm_con_val_out[r0 + 2, nnz] = v2
   return nnz + 1
 
 
-@wp.kernel
-def _eff_contact_build(
+@wp.func
+def _add_body_frame_jac(
   # Model:
-  opt_timestep: wp.array[float],
   body_rootid: wp.array[int],
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
+  dof_parentid: wp.array[int],
+  efm_con_max_dof: int,
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  worldid: int,
+  r0: int,
+  want_tangent: bool,
+  raw_bodyid: int,
+  pos: wp.vec3,
+  frame: wp.mat33,
+  weight: float,
+  nnz: int,
+  # Out:
+  efm_con_dof_out: wp.array2d[int],
+  efm_con_val_out: wp.array2d[float],
+) -> int:
+  if raw_bodyid < 0:
+    return nnz
+  b = body_weldid[raw_bodyid]
+  dofnum = body_dofnum[b]
+  if dofnum == 0:
+    return nnz
+  da = body_dofadr[b]
+  nrm = frame[0]
+  t1 = frame[1]
+  t2 = frame[2]
+  if body_simple[b] == 2:
+    for d in range(dofnum):
+      col = wp.spatial_bottom(cdof_in[worldid, da + d])
+      v0 = weight * wp.dot(nrm, col)
+      v1 = weight * wp.dot(t1, col) if want_tangent else 0.0
+      v2 = weight * wp.dot(t2, col) if want_tangent else 0.0
+      nnz = _add_con_dof(
+        efm_con_max_dof,
+        r0,
+        want_tangent,
+        da + d,
+        v0,
+        v1,
+        v2,
+        nnz,
+        efm_con_dof_out,
+        efm_con_val_out,
+      )
+    return nnz
+  offset = pos - subtree_com_in[worldid, body_rootid[b]]
+  i = da + dofnum - 1
+  while i >= 0:
+    cdof = cdof_in[worldid, i]
+    column = wp.spatial_bottom(cdof) + wp.cross(wp.spatial_top(cdof), offset)
+    v0 = weight * wp.dot(nrm, column)
+    v1 = weight * wp.dot(t1, column) if want_tangent else 0.0
+    v2 = weight * wp.dot(t2, column) if want_tangent else 0.0
+    nnz = _add_con_dof(
+      efm_con_max_dof,
+      r0,
+      want_tangent,
+      i,
+      v0,
+      v1,
+      v2,
+      nnz,
+      efm_con_dof_out,
+      efm_con_val_out,
+    )
+    i = dof_parentid[i]
+  return nnz
+
+
+def flex_passive_contact(m: Model) -> bool:
+  """Returns True if passive flex contacts are active."""
+  return bool(
+    m.has_flex_passive and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
+  )
+
+
+@wp.func
+def _build_contact_rows(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
   jnt_dofadr: wp.array[int],
   dof_parentid: wp.array[int],
   geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -4791,8 +4953,6 @@ def _eff_contact_build(
   flex_plasticadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_elem: wp.array[int],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
   efm_con_max_dof: int,
   flex_rod_has_twist: wp.array[bool],
   flex_rod_edgeadr: wp.array[int],
@@ -4802,139 +4962,149 @@ def _eff_contact_build(
   flex_vert_rodelem: wp.array[int],
   # Data in:
   plastic_in: wp.array2d[float],
-  xmat_in: wp.array2d[wp.mat33],
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   flexvert_xpos_in: wp.array2d[wp.vec3],
-  M_in: wp.array2d[float],
-  contact_dist_in: wp.array[float],
-  contact_pos_in: wp.array[wp.vec3],
-  contact_frame_in: wp.array[wp.mat33],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_flex_in: wp.array[wp.vec2i],
-  contact_elem_in: wp.array[wp.vec2i],
-  contact_vert_in: wp.array[wp.vec2i],
-  contact_worldid_in: wp.array[int],
-  contact_type_in: wp.array[int],
-  nacon_in: wp.array[int],
+  # In:
+  worldid: int,
+  r0: int,
+  want_tangent: bool,
+  geom_pair: wp.vec2i,
+  flex_pair: wp.vec2i,
+  elem_pair: wp.vec2i,
+  vert_pair: wp.vec2i,
+  gap: float,
+  pos: wp.vec3,
+  frame: wp.mat33,
   # Out:
   efm_con_dof_out: wp.array2d[int],
   efm_con_val_out: wp.array2d[float],
-  efm_con_scale_out: wp.array[float],
-  efm_con_force_out: wp.array[float],
-  efm_con_nnz_out: wp.array[int],
-):
-  """Builds rank-1 passive flex contact metric terms, normal Jacobians, and forces."""
-  cid = wp.tid()
-  if cid >= nacon_in[0]:
-    return
-
-  if not bool(contact_type_in[cid] & int(ContactType.PASSIVE)):
-    efm_con_nnz_out[cid] = 0
-    efm_con_force_out[cid] = float(0.0)
-    efm_con_scale_out[cid] = float(0.0)
-    return
-
-  worldid = contact_worldid_in[cid]
-  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-  geom_pair = contact_geom_in[cid]
-  flex_pair = contact_flex_in[cid]
-  elem_pair = contact_elem_in[cid]
-  vert_pair = contact_vert_in[cid]
-  flex0 = flex_pair[0]
-  flex1 = flex_pair[1]
-  elem0 = elem_pair[0]
-  elem1 = elem_pair[1]
-  vert0 = vert_pair[0]
-  vert1 = vert_pair[1]
-
-  k = _flex_contact_stiffness(
-    body_weldid,
-    body_dofnum,
-    body_dofadr,
-    flex_dim,
-    flex_vertadr,
-    flex_elemdataadr,
-    flex_vertbodyid,
-    flex_elem,
-    M_rownnz,
-    M_rowadr,
-    M_in,
-    worldid,
-    flex0,
-    flex1,
-    elem0,
-    elem1,
-    vert0,
-    vert1,
-  )
-
-  if k <= float(0.0):
-    efm_con_nnz_out[cid] = 0
-    efm_con_force_out[cid] = float(0.0)
-    efm_con_scale_out[cid] = float(0.0)
-    return
-
-  gap = contact_dist_in[cid]
-  pos = contact_pos_in[cid]
-  normal = contact_frame_in[cid][0]
-
+) -> int:
+  """Builds normal (and optionally tangent) Jacobian rows in a single pass."""
   nnz = int(0)
+  nrm = frame[0]
+  t1 = frame[1]
+  t2 = frame[2]
 
   for side in range(2):
+    sgn = 1.0 if side == 1 else -1.0
     fs = flex_pair[side]
     if fs < 0:
+      gs = geom_pair[side]
+      if gs >= 0:
+        nnz = _add_body_frame_jac(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          efm_con_max_dof,
+          subtree_com_in,
+          cdof_in,
+          worldid,
+          r0,
+          want_tangent,
+          geom_bodyid[gs],
+          pos,
+          frame,
+          sgn,
+          nnz,
+          efm_con_dof_out,
+          efm_con_val_out,
+        )
       continue
     vs = vert_pair[side]
     es = elem_pair[side]
-    sgn = 1.0 if side == 1 else -1.0
+    vert_opp = vert_pair[1 - side] if flex_pair[1 - side] == fs else -1
     if vs >= 0:
       gv = flex_vertadr[fs] + vs
-      b = body_weldid[flex_vertbodyid[gv]]
-      if body_dofnum[b] == 3:
-        da = body_dofadr[b]
-        n_loc = wp.transpose(xmat_in[worldid, b]) @ normal
-        for ax in range(3):
-          nnz = _add_con_dof(
-            efm_con_max_dof,
-            cid,
-            da + ax,
-            sgn * n_loc[ax],
-            nnz,
-            efm_con_dof_out,
-            efm_con_val_out,
-          )
+      nnz = _add_body_frame_jac(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        efm_con_max_dof,
+        subtree_com_in,
+        cdof_in,
+        worldid,
+        r0,
+        want_tangent,
+        flex_vertbodyid[gv],
+        pos,
+        frame,
+        sgn,
+        nnz,
+        efm_con_dof_out,
+        efm_con_val_out,
+      )
     elif es >= 0:
       dims = flex_dim[fs]
       nvrts = dims + 1
       bases = flex_elemdataadr[fs] + nvrts * es
-      ws = support.flex_elem_weights(
-        flex_dim,
-        flex_vertadr,
-        flex_elemdataadr,
-        flex_elem,
-        flexvert_xpos_in,
-        fs,
-        es,
-        pos,
-        worldid,
-      )
+      v_s = wp.vec4i(-1, -1, -1, -1)
+      n_s = int(0)
       for j in range(nvrts):
-        gv = flex_vertadr[fs] + flex_elem[bases + j]
-        b = body_weldid[flex_vertbodyid[gv]]
-        if body_dofnum[b] == 3:
-          da = body_dofadr[b]
-          n_loc = wp.transpose(xmat_in[worldid, b]) @ normal
-          for ax in range(3):
-            nnz = _add_con_dof(
-              efm_con_max_dof,
-              cid,
-              da + ax,
-              sgn * ws[j] * n_loc[ax],
-              nnz,
-              efm_con_dof_out,
-              efm_con_val_out,
-            )
+        v_local = flex_elem[bases + j]
+        if vert_opp >= 0 and v_local == vert_opp:
+          continue
+        v_s[n_s] = flex_vertadr[fs] + v_local
+        n_s += 1
+      if n_s == nvrts:
+        ws = support.flex_elem_weights(
+          flex_dim,
+          flex_vertadr,
+          flex_elemdataadr,
+          flex_elem,
+          flexvert_xpos_in,
+          fs,
+          es,
+          pos,
+          worldid,
+        )
+      elif n_s == 1:
+        ws = wp.vec4(1.0, 0.0, 0.0, 0.0)
+      elif n_s == 2:
+        x0 = flexvert_xpos_in[worldid, v_s[0]]
+        x1 = flexvert_xpos_in[worldid, v_s[1]]
+        ab = x1 - x0
+        len2 = wp.dot(ab, ab)
+        t = wp.clamp(math.safe_div(wp.dot(pos - x0, ab), len2), 0.0, 1.0)
+        ws = wp.vec4(1.0 - t, t, 0.0, 0.0)
+      elif n_s == 3:
+        wt = support.tri_weights(
+          pos,
+          flexvert_xpos_in[worldid, v_s[0]],
+          flexvert_xpos_in[worldid, v_s[1]],
+          flexvert_xpos_in[worldid, v_s[2]],
+        )
+        ws = wp.vec4(wt[0], wt[1], wt[2], 0.0)
+      else:
+        ws = wp.vec4(0.0, 0.0, 0.0, 0.0)
+      for j in range(n_s):
+        nnz = _add_body_frame_jac(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          efm_con_max_dof,
+          subtree_com_in,
+          cdof_in,
+          worldid,
+          r0,
+          want_tangent,
+          flex_vertbodyid[v_s[j]],
+          pos,
+          frame,
+          sgn * ws[j],
+          nnz,
+          efm_con_dof_out,
+          efm_con_val_out,
+        )
 
     (
       dof_twist,
@@ -4978,14 +5148,20 @@ def _eff_contact_build(
       vert_pair,
       gap,
       pos,
-      normal,
+      nrm,
     )
     if dof_twist >= 0:
+      v0 = wp.dot(nrm, dp_twist)
+      v1 = wp.dot(t1, dp_twist) if want_tangent else 0.0
+      v2 = wp.dot(t2, dp_twist) if want_tangent else 0.0
       nnz = _add_con_dof(
         efm_con_max_dof,
-        cid,
+        r0,
+        want_tangent,
         dof_twist,
-        wp.dot(normal, dp_twist),
+        v0,
+        v1,
+        v2,
         nnz,
         efm_con_dof_out,
         efm_con_val_out,
@@ -5013,49 +5189,278 @@ def _eff_contact_build(
             sgn * esgn,
             inv_le_rod,
           )
+          v0 = wp.dot(nrm, dp_k)
+          v1 = wp.dot(t1, dp_k) if want_tangent else 0.0
+          v2 = wp.dot(t2, dp_k) if want_tangent else 0.0
           nnz = _add_con_dof(
             efm_con_max_dof,
-            cid,
+            r0,
+            want_tangent,
             da_k,
-            wp.dot(normal, dp_k),
+            v0,
+            v1,
+            v2,
             nnz,
             efm_con_dof_out,
             efm_con_val_out,
           )
           da_k = dof_parentid[da_k]
 
-  # Compact zero entries
+  return nnz
+
+
+@wp.func
+def _compact_contact_row(
+  # In:
+  rowid: int,
+  nnz: int,
+  # Out:
+  efm_con_dof_out: wp.array2d[int],
+  efm_con_val_out: wp.array2d[float],
+  efm_con_nnz_out: wp.array[int],
+) -> int:
   real_nnz = int(0)
   for idx in range(nnz):
-    if wp.abs(efm_con_val_out[cid, idx]) > 1e-12:
+    val = efm_con_val_out[rowid, idx]
+    if wp.abs(val) > 1e-12:
       if real_nnz != idx:
-        efm_con_dof_out[cid, real_nnz] = efm_con_dof_out[cid, idx]
-        efm_con_val_out[cid, real_nnz] = efm_con_val_out[cid, idx]
+        efm_con_dof_out[rowid, real_nnz] = efm_con_dof_out[rowid, idx]
+        efm_con_val_out[rowid, real_nnz] = val
       real_nnz += 1
+  efm_con_nnz_out[rowid] = real_nnz
+  return real_nnz
 
-  efm_con_nnz_out[cid] = real_nnz
-  if real_nnz > 0:
-    efm_con_force_out[cid] = -k * wp.min(gap, float(0.0))
-    efm_con_scale_out[cid] = timestep * timestep * k
+
+@wp.func
+def _zero_contact_row(
+  # In:
+  rowid: int,
+  # Out:
+  efm_con_scale_out: wp.array[float],
+  efm_con_force_out: wp.array[float],
+  efm_con_nnz_out: wp.array[int],
+):
+  efm_con_nnz_out[rowid] = 0
+  efm_con_scale_out[rowid] = float(0.0)
+  efm_con_force_out[rowid] = float(0.0)
+
+
+@wp.kernel
+def _eff_contact_build(
+  # Model:
+  opt_timestep: wp.array[float],
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
+  jnt_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
+  geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemnum: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_plasticadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  efm_con_max_dof: int,
+  efm_con_stride: int,
+  flex_rod_has_twist: wp.array[bool],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_jnt: wp.array[int],
+  flex_elem_rodedge: wp.array[wp.vec2i],
+  flex_vert_rodelem: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  plastic_in: wp.array2d[float],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  M_in: wp.array2d[float],
+  contact_dist_in: wp.array[float],
+  contact_pos_in: wp.array[wp.vec3],
+  contact_frame_in: wp.array[wp.mat33],
+  contact_friction_in: wp.array[vec5],
+  contact_dim_in: wp.array[int],
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_flex_in: wp.array[wp.vec2i],
+  contact_elem_in: wp.array[wp.vec2i],
+  contact_vert_in: wp.array[wp.vec2i],
+  contact_worldid_in: wp.array[int],
+  contact_type_in: wp.array[int],
+  nacon_in: wp.array[int],
+  # Out:
+  efm_con_dof_out: wp.array2d[int],
+  efm_con_val_out: wp.array2d[float],
+  efm_con_scale_out: wp.array[float],
+  efm_con_force_out: wp.array[float],
+  efm_con_nnz_out: wp.array[int],
+):
+  """Builds rank-1 passive flex contact metric terms, Jacobians, and normal/friction forces."""
+  cid = wp.tid()
+  r0 = efm_con_stride * cid
+  nacon = wp.min(nacon_in[0], contact_type_in.shape[0])
+  if cid >= nacon:
+    for s in range(efm_con_stride):
+      _zero_contact_row(r0 + s, efm_con_scale_out, efm_con_force_out, efm_con_nnz_out)
+    return
+
+  if not bool(contact_type_in[cid] & int(ContactType.PASSIVE)):
+    for s in range(efm_con_stride):
+      _zero_contact_row(r0 + s, efm_con_scale_out, efm_con_force_out, efm_con_nnz_out)
+    return
+
+  worldid = contact_worldid_in[cid]
+  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+  geom_pair = contact_geom_in[cid]
+  flex_pair = contact_flex_in[cid]
+  elem_pair = contact_elem_in[cid]
+  vert_pair = contact_vert_in[cid]
+
+  k = _flex_contact_stiffness(
+    body_weldid,
+    body_dofnum,
+    body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
+    flex_dim,
+    flex_vertadr,
+    flex_elemdataadr,
+    flex_vertbodyid,
+    flex_elem,
+    M_rownnz,
+    M_rowadr,
+    M_in,
+    worldid,
+    geom_pair[0],
+    geom_pair[1],
+    flex_pair[0],
+    flex_pair[1],
+    elem_pair[0],
+    elem_pair[1],
+    vert_pair[0],
+    vert_pair[1],
+  )
+  if k <= float(0.0):
+    for s in range(efm_con_stride):
+      _zero_contact_row(r0 + s, efm_con_scale_out, efm_con_force_out, efm_con_nnz_out)
+    return
+
+  gap = contact_dist_in[cid]
+  pos = contact_pos_in[cid]
+  frame = contact_frame_in[cid]
+  fn = -k * wp.min(gap, float(0.0))
+  mu = contact_friction_in[cid][0]
+  want_tangent = (efm_con_stride >= 3) and (contact_dim_in[cid] >= 3) and (fn > float(0.0)) and (mu > float(0.0))
+
+  nnz = _build_contact_rows(
+    body_rootid,
+    body_weldid,
+    body_dofnum,
+    body_dofadr,
+    body_simple,
+    jnt_dofadr,
+    dof_parentid,
+    geom_type,
+    geom_bodyid,
+    flex_dim,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemnum,
+    flex_elemdataadr,
+    flex_plasticadr,
+    flex_vertbodyid,
+    flex_elem,
+    efm_con_max_dof,
+    flex_rod_has_twist,
+    flex_rod_edgeadr,
+    flex_rod_edgenum,
+    flex_rodedge_jnt,
+    flex_elem_rodedge,
+    flex_vert_rodelem,
+    plastic_in,
+    subtree_com_in,
+    cdof_in,
+    flexvert_xpos_in,
+    worldid,
+    r0,
+    want_tangent,
+    geom_pair,
+    flex_pair,
+    elem_pair,
+    vert_pair,
+    gap,
+    pos,
+    frame,
+    efm_con_dof_out,
+    efm_con_val_out,
+  )
+
+  nnz0 = _compact_contact_row(r0, nnz, efm_con_dof_out, efm_con_val_out, efm_con_nnz_out)
+  if nnz0 > 0:
+    efm_con_force_out[r0] = fn
+    efm_con_scale_out[r0] = timestep * timestep * k
   else:
-    efm_con_force_out[cid] = float(0.0)
-    efm_con_scale_out[cid] = float(0.0)
+    efm_con_force_out[r0] = float(0.0)
+    efm_con_scale_out[r0] = float(0.0)
+
+  if efm_con_stride >= 3:
+    r1 = r0 + 1
+    r2 = r0 + 2
+    tangent_active = False
+    if want_tangent:
+      vel0 = float(0.0)
+      for a in range(nnz0):
+        vel0 += efm_con_val_out[r0, a] * qvel_in[worldid, efm_con_dof_out[r0, a]]
+      if gap - timestep * vel0 <= float(0.0):
+        tangent_active = True
+        nnz1 = _compact_contact_row(r1, nnz, efm_con_dof_out, efm_con_val_out, efm_con_nnz_out)
+        nnz2 = _compact_contact_row(r2, nnz, efm_con_dof_out, efm_con_val_out, efm_con_nnz_out)
+        vt1 = float(0.0)
+        for a in range(nnz1):
+          vt1 += efm_con_val_out[r1, a] * qvel_in[worldid, efm_con_dof_out[r1, a]]
+        vt2 = float(0.0)
+        for a in range(nnz2):
+          vt2 += efm_con_val_out[r2, a] * qvel_in[worldid, efm_con_dof_out[r2, a]]
+        vt = wp.sqrt(vt1 * vt1 + vt2 * vt2)
+        c = wp.min(math.safe_div(mu * fn, wp.max(vt, 1.0e-3)), timestep * k)
+        if nnz1 > 0:
+          efm_con_scale_out[r1] = timestep * c
+          efm_con_force_out[r1] = -c * vt1
+        else:
+          efm_con_scale_out[r1] = float(0.0)
+          efm_con_force_out[r1] = float(0.0)
+        if nnz2 > 0:
+          efm_con_scale_out[r2] = timestep * c
+          efm_con_force_out[r2] = -c * vt2
+        else:
+          efm_con_scale_out[r2] = float(0.0)
+          efm_con_force_out[r2] = float(0.0)
+    if not tangent_active:
+      _zero_contact_row(r1, efm_con_scale_out, efm_con_force_out, efm_con_nnz_out)
+      _zero_contact_row(r2, efm_con_scale_out, efm_con_force_out, efm_con_nnz_out)
 
 
 def build_efm_contact(
   m: Model, d: Data, rebuild: bool = True
 ) -> tuple[wp.array2d[int], wp.array2d[float], wp.array[float], wp.array[float], wp.array[int]]:
   """Allocates and builds rank-1 passive flex contact metric terms."""
-  efm_con_dof = wp.zeros((d.naconmax, m.efm_con_max_dof), dtype=int)
-  efm_con_val = wp.zeros((d.naconmax, m.efm_con_max_dof), dtype=float)
-  efm_con_scale = wp.zeros(d.naconmax, dtype=float)
-  efm_con_force = wp.zeros(d.naconmax, dtype=float)
-  efm_con_nnz = wp.zeros(d.naconmax, dtype=int)
-  if (
-    rebuild
-    and m.has_flex_passive
-    and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
-  ):
+  nrowmax = m.efm_con_stride * d.naconmax
+  efm_con_dof = wp.zeros((nrowmax, m.efm_con_max_dof), dtype=int)
+  efm_con_val = wp.zeros((nrowmax, m.efm_con_max_dof), dtype=float)
+  efm_con_scale = wp.zeros(nrowmax, dtype=float)
+  efm_con_force = wp.zeros(nrowmax, dtype=float)
+  efm_con_nnz = wp.zeros(nrowmax, dtype=int)
+  if rebuild and flex_passive_contact(m):
     wp.launch(
       _eff_contact_build,
       dim=d.naconmax,
@@ -5065,9 +5470,13 @@ def build_efm_contact(
         m.body_weldid,
         m.body_dofnum,
         m.body_dofadr,
+        m.body_simple,
+        m.body_subtreemass,
+        m.body_invweight0,
         m.jnt_dofadr,
         m.dof_parentid,
         m.geom_type,
+        m.geom_bodyid,
         m.flex_dim,
         m.flex_vertadr,
         m.flex_elemadr,
@@ -5079,14 +5488,15 @@ def build_efm_contact(
         m.M_rownnz,
         m.M_rowadr,
         m.efm_con_max_dof,
+        m.efm_con_stride,
         m.flex_rod_has_twist,
         m.flex_rod_edgeadr,
         m.flex_rod_edgenum,
         m.flex_rodedge_jnt,
         m.flex_elem_rodedge,
         m.flex_vert_rodelem,
+        d.qvel,
         d.plastic,
-        d.xmat,
         d.subtree_com,
         d.cdof,
         d.flexvert_xpos,
@@ -5094,6 +5504,8 @@ def build_efm_contact(
         d.contact.dist,
         d.contact.pos,
         d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
         d.contact.geom,
         d.contact.flex,
         d.contact.elem,
@@ -5115,7 +5527,7 @@ def build_efm_contact(
 
 @cache_kernel
 def _eff_contact_force(max_dof: int, deterministic: bool = False):
-  """Applies passive contact normal repulsion forces into qfrc_spring."""
+  """Applies passive contact normal forces into qfrc_spring and friction into qfrc_damper."""
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -5123,6 +5535,8 @@ def _eff_contact_force(max_dof: int, deterministic: bool = False):
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
+    # Model:
+    efm_con_stride: int,
     # Data in:
     contact_worldid_in: wp.array[int],
     # In:
@@ -5132,19 +5546,24 @@ def _eff_contact_force(max_dof: int, deterministic: bool = False):
     efm_con_nnz_in: wp.array[int],
     # Data out:
     qfrc_spring_out: wp.array2d[float],
+    qfrc_damper_out: wp.array2d[float],
   ):
-    cid = wp.tid()
-    nnz = efm_con_nnz_in[cid]
+    rowid = wp.tid()
+    nnz = efm_con_nnz_in[rowid]
     if nnz == 0:
       return
-    f = efm_con_force_in[cid]
+    f = efm_con_force_in[rowid]
     if f == float(0.0):
       return
-    worldid = contact_worldid_in[cid]
+    worldid = contact_worldid_in[rowid // efm_con_stride]
+    is_normal = (rowid % efm_con_stride) == 0
     for a in range(nnz):
-      dof = efm_con_dof_in[cid, a]
-      val = efm_con_val_in[cid, a]
-      wp.atomic_add(qfrc_spring_out, worldid, dof, f * val)
+      dof = efm_con_dof_in[rowid, a]
+      val = efm_con_val_in[rowid, a]
+      if is_normal:
+        wp.atomic_add(qfrc_spring_out, worldid, dof, f * val)
+      else:
+        wp.atomic_add(qfrc_damper_out, worldid, dof, f * val)
 
   return kernel
 
@@ -5191,38 +5610,38 @@ def passive(m: Model, d: Data):
   )
 
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  if m.ntendon:
-    wp.launch(
-      _spring_damper_tendon_passive(det_atomics),
-      dim=(d.nworld, m.ntendon, m.max_ten_J_rownnz),
-      inputs=[
-        m.tendon_actuatorid,
-        m.tendon_plasticadr,
-        m.ten_J_rownnz,
-        m.ten_J_rowadr,
-        m.ten_J_colind,
-        m.tendon_stiffness,
-        m.tendon_stiffnesspoly,
-        m.tendon_damping,
-        m.tendon_dampingpoly,
-        m.tendon_lengthspring,
-        m.actuator_trntype,
-        m.actuator_trnid,
-        m.actuator_damping,
-        m.actuator_dampingpoly,
-        m.actuator_gear,
-        d.plastic,
-        d.ten_J,
-        d.ten_length,
-        d.ten_velocity,
-        dsbl_spring,
-        dsbl_damper,
-      ],
-      outputs=[
-        d.qfrc_spring,
-        d.qfrc_damper,
-      ],
-    )
+  wp.launch(
+    _spring_damper_tendon_passive(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+    dim=(d.nworld, m.ntendon),
+    inputs=[
+      m.tendon_type,
+      m.tendon_actuatorid,
+      m.tendon_plasticadr,
+      m.ten_J_rownnz,
+      m.ten_J_rowadr,
+      m.ten_J_colind,
+      m.tendon_stiffness,
+      m.tendon_stiffnesspoly,
+      m.tendon_damping,
+      m.tendon_dampingpoly,
+      m.tendon_lengthspring,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_gear,
+      d.plastic,
+      d.ten_J,
+      d.ten_length,
+      d.ten_velocity,
+      dsbl_spring,
+      dsbl_damper,
+    ],
+    outputs=[
+      d.qfrc_spring,
+      d.qfrc_damper,
+    ],
+  )
 
   if not (dsbl_spring and dsbl_damper):
     wp.launch(
@@ -5303,6 +5722,7 @@ def passive(m: Model, d: Data):
       inputs=[
         m.opt.timestep,
         m.flex_dim,
+        m.flex_interp,
         m.flex_vertadr,
         m.flex_edgeadr,
         m.flex_elemadr,
@@ -5394,11 +5814,10 @@ def passive(m: Model, d: Data):
     )
 
   gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
-  d.qfrc_gravcomp.zero_()
   if gravity_enabled:
     wp.launch(
-      _gravity_force(det_atomics),
-      dim=(d.nworld, m.nbody - 1, m.nv),
+      _gravity_force,
+      dim=(d.nworld, m.nv),
       inputs=[
         m.opt.gravity,
         m.body_parentid,
@@ -5406,6 +5825,7 @@ def passive(m: Model, d: Data):
         m.body_mass,
         m.body_gravcomp,
         m.dof_bodyid,
+        m.body_subtreenum,
         m.body_isdofancestor,
         d.xipos,
         d.subtree_com,
@@ -5413,6 +5833,8 @@ def passive(m: Model, d: Data):
       ],
       outputs=[d.qfrc_gravcomp],
     )
+  else:
+    d.qfrc_gravcomp.zero_()
 
   # Launch passive interp kernel for interpolated flex (trilinear/quadratic)
   if m.nflex and m.nflexintcell > 0:
@@ -5473,19 +5895,20 @@ def passive(m: Model, d: Data):
         use_timestep=False,
         snh_only=True,
       )
-    if m.opt.integrator == IntegratorType.DISCRETE and m.has_flex_passive:
+    if m.opt.integrator == IntegratorType.DISCRETE and flex_passive_contact(m):
       efm_con_dof, efm_con_val, _, efm_con_force, efm_con_nnz = build_efm_contact(m, d, rebuild=True)
       wp.launch(
         _eff_contact_force(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-        dim=d.naconmax,
+        dim=m.efm_con_stride * d.naconmax,
         inputs=[
+          m.efm_con_stride,
           d.contact.worldid,
           efm_con_dof,
           efm_con_val,
           efm_con_force,
           efm_con_nnz,
         ],
-        outputs=[d.qfrc_spring],
+        outputs=[d.qfrc_spring, d.qfrc_damper],
       )
 
   if m.has_fluid:
