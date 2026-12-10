@@ -386,6 +386,17 @@ class StagewiseNLPModel(AbstractNLPModel):
       terminal_eq_lam = terminal_lam[:n_terminal_eq]
       terminal_ineq_lam = terminal_lam[n_terminal_eq:]
 
+      if not N:
+        def endpoint_lagrangian(x):
+          value = terminal_lagrangian(
+              x, terminal_eq_lam, terminal_ineq_lam, obj_factor, params,
+          )
+          if not self._gauss_newton and initial_lam.size:
+            value += jp.vdot(initial_lam, self.initial_equality_constraint(x, params))
+          return value
+
+        return jax.hessian(endpoint_lagrangian)(xs[0])[jp.tril_indices(nx)]
+
       initial_lams = jp.zeros((N, n_initial_eq)).at[0].set(initial_lam)
 
       def local_hessian(
