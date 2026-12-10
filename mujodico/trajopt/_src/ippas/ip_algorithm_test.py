@@ -12,7 +12,7 @@ from mujodico.trajopt._src.ippas import IppasOptions
 from mujodico.trajopt._src.ippas import IppasSolver
 from mujodico.trajopt._src.ippas import IppasStatus
 from mujodico.trajopt._src.ippas.test_util import simple_model
-from mujodico.trajopt._src.ippas_trajopt import IppasTrajOpt
+from mujodico.trajopt._src.ippas.ippas_trajopt import IppasTrajOpt
 from mujodico.trajopt._src.stagewise_ocp_model import StagewiseOcpModel
 
 
