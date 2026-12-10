@@ -22,7 +22,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jp
 
-from mujodico.trajopt._src.ippas import equality_constrained_lqr as lqr
+from mujodico.trajopt._src.lqr import equality_constrained_lqr as lqr
 from mujodico.trajopt._src.ippas import ip_primal_dual_system as pd
 from mujodico.trajopt._src.ippas.ip_iterate import Iterate, IterateData, all_finite, max_abs, distances
 from mujodico.trajopt._src.ippas.options import Options

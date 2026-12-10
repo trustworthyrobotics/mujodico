@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jp
 import numpy as np
 
-from mujodico.trajopt._src.ippas import equality_constrained_lqr as lqr
+from mujodico.trajopt._src.lqr import equality_constrained_lqr as lqr
 from mujodico.trajopt._src.ippas import ip_primal_dual_system as pd
 
 _RHS_FIELDS = (
