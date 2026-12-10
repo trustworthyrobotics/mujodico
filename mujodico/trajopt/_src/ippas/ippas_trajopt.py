@@ -3,10 +3,10 @@ from dataclasses import replace
 
 import jax
 
-from mujodico.trajopt._src.ippas import IppasInitialGuess
-from mujodico.trajopt._src.ippas import IppasOptions
-from mujodico.trajopt._src.ippas import IppasSolver
-from mujodico.trajopt._src.ippas import IppasStatus
+from mujodico.trajopt._src.ippas.ip_algorithm import InitialGuess as IppasInitialGuess
+from mujodico.trajopt._src.ippas.ip_algorithm import Solver as IppasSolver
+from mujodico.trajopt._src.ippas.ip_algorithm import Status as IppasStatus
+from mujodico.trajopt._src.ippas.options import Options as IppasOptions
 from mujodico.trajopt._src.stagewise_ocp_model import StagewiseOcpModel
 from mujodico.trajopt._src.types import Bounds
 from mujodico.trajopt._src.types import LocalFunction

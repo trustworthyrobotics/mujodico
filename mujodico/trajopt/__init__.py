@@ -3,7 +3,7 @@ from mujodico.trajopt._src.fatrop_trajopt import FatropTrajOpt
 from mujodico.trajopt._src.impact import ImpactStatus
 from mujodico.trajopt._src.impact import ImpactTrajOpt
 from mujodico.trajopt._src.ipopt_trajopt import IpoptTrajOpt
-from mujodico.trajopt._src.ippas_trajopt import IppasTrajOpt, IppasStatus
+from mujodico.trajopt._src.ippas import IppasTrajOpt, IppasStatus
 from mujodico.trajopt._src.knitro_trajopt import KnitroTrajOpt
 from mujodico.trajopt._src.transcriptions import contact_implicit_transcription
 from mujodico.trajopt._src.transcriptions import lifted_shooting_transcription
