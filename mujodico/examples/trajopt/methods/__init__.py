@@ -1,7 +1,6 @@
 from mujodico.examples.trajopt.methods.ccopt_contact_implicit import CcoptCrossoverContactImplicit
 from mujodico.examples.trajopt.methods.ccopt_contact_implicit import CcoptPenaltyContactImplicit
 from mujodico.examples.trajopt.methods.ccopt_contact_implicit import CcoptRelaxationContactImplicit
-from mujodico.examples.trajopt.methods.ciopt_contact_implicit import CioptImpactContactImplicit
 from mujodico.examples.trajopt.methods.fatrop_lifted_multiple_shooting import FatropLiftedMultipleShooting
 from mujodico.examples.trajopt.methods.fatrop_multiple_shooting import FatropMultipleShooting
 from mujodico.examples.trajopt.methods.impact_contact_implicit import ImpactContactImplicit
@@ -22,7 +21,6 @@ __all__ = [
     'CcoptCrossoverContactImplicit',
     'CcoptPenaltyContactImplicit',
     'CcoptRelaxationContactImplicit',
-    'CioptImpactContactImplicit',
     'FatropLiftedMultipleShooting',
     'FatropMultipleShooting',
     'ImpactContactImplicit',
@@ -44,7 +42,6 @@ _METHODS = [
     CcoptCrossoverContactImplicit,
     CcoptPenaltyContactImplicit,
     CcoptRelaxationContactImplicit,
-    CioptImpactContactImplicit,
     FatropLiftedMultipleShooting,
     FatropMultipleShooting,
     ImpactContactImplicit,
