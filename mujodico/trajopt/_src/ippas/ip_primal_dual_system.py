@@ -92,7 +92,7 @@ from dataclasses import dataclass, replace
 import jax
 import jax.numpy as jp
 
-from mujodico.trajopt._src.ippas import equality_constrained_lqr as lqr
+from mujodico.trajopt._src.lqr import equality_constrained_lqr as lqr
 from mujodico.trajopt._src.ippas.ip_iterate import (
   Iterate,
   IterateData,

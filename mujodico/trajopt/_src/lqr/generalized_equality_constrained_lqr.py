@@ -62,7 +62,7 @@ from dataclasses import replace
 import jax
 import jax.numpy as jp
 
-from mujodico.trajopt._src.ippas import equality_constrained_lqr as lqr
+from mujodico.trajopt._src.lqr import equality_constrained_lqr as lqr
 
 
 def _matvec(matrix, vector):
