@@ -1,5 +1,7 @@
 from mujodico.trajopt._src.ccopt_trajopt import CCOptTrajOpt
 from mujodico.trajopt._src.fatrop_trajopt import FatropTrajOpt
+from mujodico.trajopt._src.impact import ImpactStatus
+from mujodico.trajopt._src.impact import ImpactTrajOpt
 from mujodico.trajopt._src.ipopt_trajopt import IpoptTrajOpt
 from mujodico.trajopt._src.ippas_trajopt import IppasTrajOpt, IppasStatus
 from mujodico.trajopt._src.knitro_trajopt import KnitroTrajOpt
@@ -11,6 +13,8 @@ from mujodico.trajopt._src.types import LocalComplementarityConstraint
 __all__ = [
     'CCOptTrajOpt',
     'FatropTrajOpt',
+    'ImpactStatus',
+    'ImpactTrajOpt',
     'IpoptTrajOpt',
     'IppasStatus',
     'IppasTrajOpt',
