@@ -112,9 +112,8 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jp
 import numpy as np
-from jax.scipy.linalg import lu_factor, lu_solve
 
-from mujodico.trajopt._src.lqr import affine_scan
+from mujodico.trajopt._src.lqr import block_tridiagonal_lqr as lqr
 
 
 def _penalty(name, value, shape, dtype):
@@ -130,23 +129,13 @@ def _matvec(matrix, vector):
   return (matrix @ vector[..., None])[..., 0]
 
 
-def _sym(matrix):
-  return 0.5 * (matrix + matrix.swapaxes(-1, -2))
-
-
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class _MatrixCache:
   stage_rho: jax.Array
   terminal_rho: jax.Array
-  stage_lu: tuple[jax.Array, jax.Array]
-  Minv_K: jax.Array
-  Minv_L: jax.Array
-  V: jax.Array
-  forward_lu: tuple[jax.Array, jax.Array]
-  GT: jax.Array
-  backward_scan: affine_scan.AffineScanCache | None
-  forward_scan: affine_scan.AffineScanCache | None
+  rho0: jax.Array
+  reduced: lqr.BlockTridiagonalLQR
 
 
 @jax.tree_util.register_dataclass
@@ -316,39 +305,16 @@ def _effective_penalties(p: AugmentedLagrangianLQR) -> tuple[jax.Array, jax.Arra
   return jp.concatenate((path[:-1], p.rho_dyn), axis=1), path[-1]
 
 
-def _compose_boundary(later, earlier):
-  # For two boundary Hessians on (x, z) and (z, y) having blocks
-  # (X, B, Z₁) and (Z₂, C, Y). Their joint Hessian on (x, z, y) is
-  #
-  #   ⎡ X     B     0 ⎤
-  #   ⎢ Bᵀ  Z₁+Z₂   C ⎥
-  #   ⎣ 0     Cᵀ    Y ⎦
-  #
-  # Stationarity in z gives Bᵀx + (Z₁+Z₂)z + Cy = 0, hence
-  # z = −(Z₁+Z₂)⁻¹(Bᵀx + Cy). Let S = Z₁+Z₂, substitution gives
-  #
-  #   ⎡ X  0 ⎤   ⎡ B  ⎤
-  #   ⎣ 0  Y ⎦ − ⎣ Cᵀ ⎦ S⁻¹ [Bᵀ  C].
-  #
-  # Hence, the composition is
-  #
-  #   (X, B, Z₁) ⊗ (Z₂, C, Y) = (X − BS⁻¹Bᵀ, −BS⁻¹C, Y − CᵀS⁻¹C).
-  xx, xz, zz_left = earlier
-  zz_right, zy, yy = later
-  lu = lu_factor(zz_left + zz_right)
-  zx_map, zy_map = jp.split(lu_solve(lu, jp.hstack((xz.T, zy))), 2, axis=1)
-  return _sym(xx - xz @ zx_map), -xz @ zy_map, _sym(yy - zy.T @ zy_map)
-
-
-def _build_matrix_cache(p, stage_rho, terminal_rho):
+def _build_matrix_cache(p, stage_rho, terminal_rho, rho0, **rhs):
+  """Solve the reduced system and cache its factors for subsequent steps."""
   # Fix x = xₖ and y = xₖ₊₁. Collect the local duals wₖ = (βₖ, ηₖ[ℐₖ], λₖ₊₁)
-  # and let Pₖ = diag(ρ̃ₖ).
+  # and let Ρₖ = diag(ρ̃ₖ).
   #
   #        ⎡ Eˣₖ     ⎤        ⎡ Eᵘₖ     ⎤        ⎡ 0  ⎤       ⎡ eₖ     ⎤
-  #   Jˣ = ⎢ Hˣₖ[ℐₖ] ⎥,  Jᵘ = ⎢ Hᵘₖ[ℐₖ] ⎥,  Jʸ = ⎢ 0  ⎥,  aₖ = ⎢ hₖ[ℐₖ] ⎥ + Pₖ⁻¹w̅.
-  #        ⎣ Aₖ      ⎦        ⎣ Bₖ      ⎦        ⎣ Fₖ ⎦        ⎣ cₖ    ⎦
+  #   Jˣ = ⎢ Hˣₖ[ℐₖ] ⎥,  Jᵘ = ⎢ Hᵘₖ[ℐₖ] ⎥,  Jʸ = ⎢ 0  ⎥,  aₖ = ⎢ hₖ[ℐₖ] ⎥ + Ρₖ⁻¹w̄ₖ.
+  #        ⎣ Aₖ      ⎦        ⎣ Bₖ      ⎦        ⎣ Fₖ ⎦       ⎣ cₖ     ⎦
   #
-  # The linearized dual equations are Jˣx + Jᵘuₖ + Jʸy − Pₖ⁻¹wₖ + aₖ = 0.
+  # The linearized dual equations are Jˣx + Jᵘuₖ + Jʸy − Ρₖ⁻¹wₖ + aₖ = 0.
   enabled = stage_rho > 0
   Jx = jp.concatenate((p.Ex[:-1], p.Hx[:-1], p.A), axis=1)
   Ju = jp.concatenate((p.Eu, p.Hu, p.B), axis=1)
@@ -356,172 +322,100 @@ def _build_matrix_cache(p, stage_rho, terminal_rho):
   Jx, Ju, Jy = (jp.where(enabled[..., None], J, 0.) for J in (Jx, Ju, Jy))
   mu = 1. / jp.where(enabled, stage_rho, 1.)
 
-  def boundary(Q, N, R, Jx, Ju, Jy, mu):
-    # Stack Nᵀx + Ru + (Jᵘ)ᵀw + r = 0 with the above dual equations
-    #
-    #       ⎡ R   (Jᵘ)ᵀ ⎤      ⎡ Nᵀ ⎤      ⎡ 0  ⎤      ⎡ r ⎤
-    #   M = ⎣ Jᵘ  −Pₖ⁻¹ ⎦, K = ⎣ Jˣ ⎦, L = ⎣ Jʸ ⎦, d = ⎣ a ⎦.
-    #
-    #   Ms + Kx + Ly + d = 0   ⟹   s = (u, w) = −M⁻¹(Kx + Ly + d).
-    M = jp.block([[R, Ju.T], [Ju, -jp.diag(mu)]])
-    K = jp.vstack((N.T, Jx))
-    L = jp.vstack((jp.zeros_like(N.T), Jy))
-    lu = lu_factor(M)
-    Minv_K, Minv_L = jp.split(lu_solve(lu, jp.hstack((K, L))), 2, axis=1)
-    # Substitute s into the two endpoint gradients.
-    #   ∇ₓφ = Qx + q + Kᵀs = Dˣˣx + Dˣʸy + dˣ,
-    #   ∇ᵧφ = Lᵀs          = (Dˣʸ)ᵀx + Dʸʸy + dʸ.
-    #
-    # The resulting quadratic couples only the endpoints x and y.
-    #   φ(x, y) = ½ xᵀDˣˣx + xᵀDˣʸy + ½ yᵀDʸʸy + (dˣ)ᵀx + (dʸ)ᵀy.
-    #
-    # Cache its Hessian blocks. _solve_rhs computes the linear terms.
-    #   Dˣˣ = Q − KᵀM⁻¹K,   Dˣʸ = −KᵀM⁻¹L,   Dʸʸ = −LᵀM⁻¹L.
-    Dxx = _sym(Q - K.T @ Minv_K)
-    Dxy = -(K.T @ Minv_L)
-    Dyy = _sym(-L.T @ Minv_L)
-    return (Dxx, Dxy, Dyy), (lu, Minv_K, Minv_L)
+  # Use sₖ = (uₖ, wₖ) as the local variable in BlockTridiagonalLQR.
+  # Stacking the control and dual equations gives Mₖsₖ + Kₖx + Lₖy + dₖ = 0.
+  #
+  #        ⎡ Rₖ  (Jᵘ)ᵀ ⎤       ⎡ Nₖᵀ ⎤       ⎡ 0  ⎤       ⎡ rₖ ⎤
+  #   Mₖ = ⎣ Jᵘ  −Ρₖ⁻¹ ⎦, Kₖ = ⎣ Jˣ  ⎦, Lₖ = ⎣ Jʸ ⎦, dₖ = ⎣ aₖ ⎦.
+  def saddle_block(R, Ju, mu):
+    return jp.block([[R, Ju.T], [Ju, -jp.diag(mu)]])
 
-  (Dxx, Dxy, Dyy), (stage_lu, Minv_K, Minv_L) = jax.vmap(boundary)(
-      p.Q[:-1], p.N, p.R, Jx, Ju, Jy, mu)
+  M = jax.vmap(saddle_block)(p.R, Ju, mu)
+  NT = p.N.swapaxes(1, 2)
+  K = jp.concatenate((NT, Jx), axis=1)
+  L = jp.concatenate((jp.zeros_like(NT), Jy), axis=1)
 
-  # At the terminal stage, collect the duals wₜ = (βₜ, ηₜ[ℐₜ]) and let Pₜ = diag(ρ̃ₜ).
+  # At the terminal stage, collect the duals wₜ = (βₜ, ηₜ[ℐₜ]) and let Ρₜ = diag(ρ̃ₜ).
   #
   #       ⎡ Eˣₜ     ⎤       ⎡ eₜ     ⎤
   #   Jₜ = ⎣ Hˣₜ[ℐₜ] ⎦,  aₜ = ⎣ hₜ[ℐₜ] ⎦.
   #
   # The linearized dual equations are wₜ = w̄ₜ + Ρₜ(Jₜxₜ + aₜ).
-  # Substitute into Qₜxₜ + qₜ + Jₜᵀwₜ = Vₜxₜ + vₜ gives
+  # Substituting into Qₜxₜ + qₜ + Jₜᵀwₜ = Vₜxₜ + vₜ gives
   #
   #   Vₜ = Qₜ + JₜᵀΡₜJₜ,   vₜ = qₜ + Jₜᵀ(w̄ₜ + Ρₜaₜ).
   J_T = jp.where(terminal_rho[:, None] > 0, jp.vstack((p.Ex[-1], p.Hx[-1])), 0.)
-  V_T = p.Q[-1] + J_T.T @ (terminal_rho[:, None] * J_T)
-
-  zero = jp.zeros_like(V_T[None])
-  V, _, _ = jax.lax.associative_scan(
-      jax.vmap(_compose_boundary),
-      (
-          jp.concatenate((Dxx, _sym(V_T)[None])),
-          jp.concatenate((Dxy, zero)),
-          jp.concatenate((Dyy, zero)),
-      ),
-      reverse=True,
-  )
-
-  # For x = xₖ and y = xₖ₊₁, the future value function is, up to a constant,
-  #   𝒱ₖ₊₁(y) = ½ yᵀVₖ₊₁y + vₖ₊₁ᵀy.
-  #
-  # Combining it with the current stage quadratic gives
-  #   φₖ(x, y) + 𝒱ₖ₊₁(y) = ½ xᵀDˣˣₖx + xᵀDˣʸₖy
-  #                       + ½ yᵀ(Dʸʸₖ + Vₖ₊₁)y
-  #                       + (dˣₖ)ᵀx + (dʸₖ + vₖ₊₁)ᵀy.
-  #
-  # Stationarity with respect to y gives
-  #   (Dˣʸₖ)ᵀx + (Dʸʸₖ + Vₖ₊₁)y + dʸₖ + vₖ₊₁ = 0.
-  #
-  # Let Sₖ = Dʸʸₖ + Vₖ₊₁. Solving for y gives
-  #   y = −Sₖ⁻¹(Dˣʸₖ)ᵀx − Sₖ⁻¹(dʸₖ + vₖ₊₁).
-  #
-  # Thus xₖ₊₁ = Gₖxₖ + gₖ, where
-  #   Gₖ = −Sₖ⁻¹(Dˣʸₖ)ᵀ,
-  #   gₖ = −Sₖ⁻¹(dʸₖ + vₖ₊₁).
-  forward_lu = jax.vmap(lu_factor)(Dyy + V[1:])
-  G = jax.vmap(lu_solve)(forward_lu, -Dxy.swapaxes(-1, -2))
-  GT = G.swapaxes(-1, -2)
-
-  return _MatrixCache(
-      stage_rho=stage_rho,
-      terminal_rho=terminal_rho,
-      stage_lu=stage_lu,
-      Minv_K=Minv_K,
-      Minv_L=Minv_L,
-      V=V,
-      forward_lu=forward_lu,
-      GT=GT,
-      # Start the backward scan at vₜ and the forward scan at x₀.
-      backward_scan=affine_scan.build(jp.concatenate((GT, zero))[::-1]),
-      forward_scan=affine_scan.build(jp.concatenate((zero, G))),
-  )
+  Q = p.Q.at[-1].add(J_T.T @ (terminal_rho[:, None] * J_T))
+  Q = Q.at[0].add(jp.diag(rho0))
+  reduced = lqr.BlockTridiagonalLQR.create(Q=Q, K=K, M=M, L=L, **rhs)
+  result = lqr.solve(reduced)
+  cache = _MatrixCache(stage_rho, terminal_rho, rho0, result.replace_rhs(x0=None))
+  return result.x, result.u, result.lmbda0, cache
 
 
-def _solve_rhs(p, cache):
+def solve(prob: AugmentedLagrangianLQR) -> AugmentedLagrangianLQR:
+  """Return one undamped Newton candidate with reusable matrix factors."""
+  p = prob
+  stage_rho, rho_T = _effective_penalties(p)
   nu = p.N.shape[2]
   ng, nh = p.e.shape[1], p.h.shape[1]
 
-  # Build the right-hand side for each  sₖ = -Mₖ⁻¹(Kₖxₖ + Lₖxₖ₊₁ + dₖ).
+  # Build the local linear term dₖ for sₖ = (uₖ, wₖ).
   #
   #        ⎡ rₖ ⎤        ⎡ eₖ     ⎤       ⎡ β̄ₖ     ⎤
   #   dₖ = ⎣ aₖ ⎦,   aₖ = ⎢ hₖ[ℐₖ] ⎥ + Ρₖ⁻¹ ⎢ η̄ₖ[ℐₖ] ⎥.
   #                     ⎣ cₖ     ⎦       ⎣ λ̄ₖ₊₁   ⎦
-  enabled = cache.stage_rho > 0
+  enabled = stage_rho > 0
   offsets = jp.concatenate((p.e[:-1], p.h[:-1], p.c), axis=1)
   centers = jp.concatenate((p.beta_bar[:-1], p.eta_bar[:-1], p.lmbda_bar[1:]), axis=1)
-  shift = centers / jp.where(enabled, cache.stage_rho, 1.)
+  shift = centers / jp.where(enabled, stage_rho, 1.)
   dual_rhs = jp.where(enabled, offsets + shift, 0.)
   d = jp.concatenate((p.r, dual_rhs), axis=1)
-  Minv_d = jax.vmap(lu_solve)(cache.stage_lu, d)
-
-  # Eliminating sₖ leaves linear terms (dˣₖ)ᵀxₖ + (dʸₖ)ᵀxₖ₊₁ in φₖ.
-  #   dˣₖ = qₖ − KₖᵀMₖ⁻¹dₖ,
-  #   dʸₖ =   − LₖᵀMₖ⁻¹dₖ.
-  dx = p.q[:-1] - _matvec(cache.Minv_K.swapaxes(-1, -2), d)
-  dy = -_matvec(cache.Minv_L.swapaxes(-1, -2), d)
 
   # Terminal value function linear term
   #   vₜ = qₜ + Jₜᵀ(w̄ₜ + Ρₜaₜ).
-  rho_T = cache.terminal_rho
   J_T = jp.where(rho_T[:, None] > 0, jp.vstack((p.Ex[-1], p.Hx[-1])), 0.)
   center_T = jp.concatenate((p.beta_bar[-1], p.eta_bar[-1]))
   offset_T = jp.concatenate((p.e[-1], p.h[-1]))
   dual_const = jp.where(rho_T > 0, center_T + rho_T * offset_T, 0.)
-  v_T = p.q[-1] + J_T.T @ dual_const
+  q = p.q.at[-1].add(J_T.T @ dual_const)
 
-  # For x = xₖ and y = xₖ₊₁, combine the stage and future costs.
-  #
-  #   Ψₖ(x, y) = φₖ(x, y) + 𝒱ₖ₊₁(y)
-  #            = ½ xᵀDˣˣₖx + xᵀDˣʸₖy + ½ yᵀSₖy
-  #              + (dˣₖ)ᵀx + (dʸₖ + vₖ₊₁)ᵀy.
-  #
-  # Evaluating at the stationary next state y*(x) = Gₖx + gₖ gives
-  #   𝒱ₖ(x) = Ψₖ(x, y*(x)) = ½ xᵀVₖx + vₖᵀx.
-  #
-  # Differentiate with respect to x and match terms gives
-  #   vₖ = dˣₖ + Dˣʸₖgₖ
-  #      = dˣₖ − DˣʸₖSₖ⁻¹(dʸₖ + vₖ₊₁)
-  #      = Gₖᵀvₖ₊₁ + (dˣₖ + Gₖᵀdʸₖ).
-  v = affine_scan.apply(
-      cache.backward_scan,
-      jp.concatenate((dx + _matvec(cache.GT, dy), v_T[None]))[::-1],
-  )[::-1]
+  # A soft initial condition leaves x₀ free and adds the shifted penalty
+  #   ½ ‖x̂₀ − x₀ + Ρ₀⁻¹λ̄₀‖²[Ρ₀] = ½ x₀ᵀΡ₀x₀ − (Ρ₀x̂₀ + λ̄₀)ᵀx₀ + const.
+  # Fold its Hessian into Q₀ and its linear term into q₀ on enabled rows.
+  if p.rho0 is None:
+    rho0 = jp.zeros_like(p.x0)
+    x0 = p.x0
+  else:
+    rho0 = p.rho0
+    x0 = None
+    q = q.at[0].add(-jp.where(rho0 > 0, rho0 * p.x0 + p.lmbda_bar[0], 0.))
+  rhs = dict(q=q, r=d, x0=x0)
 
-  # Determine x₀ for the forward scan. An exact initial condition fixes x₀ = x̂₀.
-  # Otherwise, combine initial stationarity with the multiplier update.
-  #
-  #   V₀x₀ + v₀ = λ₀ = λ̄₀ + Ρ₀(x̂₀ − x₀),
-  #   (V₀ + Ρ₀)x₀ = Ρ₀x̂₀ + λ̄₀ − v₀.
-  x0 = p.x0
+  def rebuild():
+    return _build_matrix_cache(p, stage_rho, rho_T, rho0, **rhs)
+
+  def reuse():
+    result = lqr.solve(p._cache.reduced.replace_rhs(**rhs))
+    return result.x, result.u, result.lmbda0, p._cache
+
+  if p._cache is None:
+    x, s, lambda0, cache = rebuild()
+  else:
+    same = (jp.all(stage_rho == p._cache.stage_rho)
+            & jp.all(rho_T == p._cache.terminal_rho)
+            & jp.all(rho0 == p._cache.rho0))
+    x, s, lambda0, cache = jax.lax.cond(same, reuse, rebuild)
+
+  # For fixed x₀, the reduced solve returns λ₀ = ∇𝒱₀(x₀). For a soft
+  # condition, recover λ₀ from the original stationarity equation
+  #   Q₀x₀ + q₀ + K₀ᵀs₀ − λ₀ = 0.
+  # This avoids multiplying a small residual x̂₀ − x₀ by a large penalty.
   if p.rho0 is not None:
-    x0 = jp.linalg.solve(
-        cache.V[0] + jp.diag(p.rho0),
-        jp.where(p.rho0 > 0, p.rho0 * p.x0 + p.lmbda_bar[0], 0.) - v[0],
-    )
+    lambda0 = p.Q[0] @ x[0] + p.q[0] + cache.reduced.K[0].T @ s[0]
+    lambda0 = jp.where(rho0 > 0, lambda0, 0.)
 
-  # Recover the state trajectory.
-  #   gₖ = −Sₖ⁻¹(dʸₖ + vₖ₊₁),
-  #   xₖ₊₁ = Gₖxₖ + gₖ.
-  g = jax.vmap(lu_solve)(cache.forward_lu, -dy - v[1:])
-  x = affine_scan.apply(cache.forward_scan, jp.concatenate((x0[None], g)))
-
-  # Recover initial constraint multiplier.
-  #    λ₀ = V₀x₀ + v₀.
-  lambda0 = cache.V[0] @ x[0] + v[0]
-  if p.rho0 is not None:
-    lambda0 = jp.where(p.rho0 > 0, lambda0, 0.)
-
-  # Recover stage controls and multipliers.
-  #   sₖ = (uₖ, βₖ, ηₖ[ℐₖ], λₖ₊₁)
-  #      = -Mₖ⁻¹(Kₖxₖ + Lₖxₖ₊₁ + dₖ).
-  s = -(_matvec(cache.Minv_K, x[:-1]) + _matvec(cache.Minv_L, x[1:]) + Minv_d)
+  # Unpack sₖ = (uₖ, βₖ, ηₖ[ℐₖ], λₖ₊₁).
   dual = jp.where(enabled, s[:, nu:], 0.)
 
   # Recover terminal multipliers.
@@ -536,25 +430,8 @@ def _solve_rhs(p, cache):
                  eta=path[:, ng:], _cache=cache)
 
 
-def solve(prob: AugmentedLagrangianLQR) -> AugmentedLagrangianLQR:
-  """Return one undamped Newton candidate with reusable matrix factors."""
-  stage_rho, terminal_rho = _effective_penalties(prob)
-  cache = prob._cache
-  if cache is None:
-    cache = _build_matrix_cache(prob, stage_rho, terminal_rho)
-  else:
-    same = (jp.all(stage_rho == cache.stage_rho)
-            & jp.all(terminal_rho == cache.terminal_rho))
-    cache = jax.lax.cond(
-        same,
-        lambda: cache,
-        lambda: _build_matrix_cache(prob, stage_rho, terminal_rho),
-    )
-  return _solve_rhs(prob, cache)
-
-
 class NewtonStep(NamedTuple):
-  """Primal solution and dual increments relative to the supplied multipliers."""
+  """Ρrimal solution and dual increments relative to the supplied multipliers."""
   x: jax.Array
   u: jax.Array
   lmbda: jax.Array

@@ -5,7 +5,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jp
 
-from mujodico.trajopt._src.lqr import equality_constrained_lqr as lqr
+from mujodico.trajopt._src.lqr import block_tridiagonal_lqr as lqr
 
 
 def inf_norm(array):
@@ -32,40 +32,28 @@ def _curvature(model, xs, us):
 
 
 def _solve_lqr(model, damping):
-  """Solves the damped quadratic using the existing parallel LQR.
-
-  Use v[k] = [du[k], dx[k+1]] as the control, and dx[k+1] = v[k][-nx:]
-  as the LQR dynamics. Prepend a dummy stage with a zero state and a
-  control whose tail selects dx[0]. Damping every control penalizes
-  each real state and control increment once and pins the unused dummy
-  control components to zero.
-  """
-  (hi, gi), (hs, gs), (hf, gf) = model
-  horizon, nx = hs.shape[0], hf.shape[-1]
+  """Solve the damped quadratic in (Δxₖ, Δuₖ, Δxₖ₊₁) with a free Δx₀."""
+  (hi, _), (hs, _), (hf, _) = model
+  nx = hf.shape[-1]
   nu = hs.shape[-1] - 2 * nx
-  width = nx + nu
-  stages = horizon + 1
-  dtype = hs.dtype
+  x, u, y = slice(0, nx), slice(nx, nx + nu), slice(nx + nu, None)
 
-  initial_R = jp.pad(hi, ((0, 0), (nu, 0), (nu, 0)))
-  initial_r = jp.pad(gi, ((0, 0), (nu, 0)))
-  select_next = jp.pad(jp.eye(nx, dtype=dtype), ((0, 0), (nu, 0)))
-  problem = lqr.EqualityConstrainedLQR.create(
-      Q=jp.concatenate((jp.zeros_like(hi), hs[:, :nx, :nx], hf)),
-      N=jp.concatenate((jp.zeros((1, nx, width), dtype=dtype), hs[:, :nx, nx:])),
-      R=jp.concatenate((initial_R, hs[:, nx:, nx:])) + damping * jp.eye(width, dtype=dtype),
-      q=jp.concatenate((jp.zeros_like(gi), gs[:, :nx], gf)),
-      r=jp.concatenate((initial_r, gs[:, nx:])),
-      A=jp.zeros((stages, nx, nx), dtype=dtype),
-      B=jp.broadcast_to(select_next, (stages, nx, width)),
-      c=jp.zeros((stages, nx), dtype=dtype),
-      Ex=jp.zeros((stages, 0, nx), dtype=dtype),
-      Eu=jp.zeros((stages, 0, width), dtype=dtype),
-      e=jp.zeros((stages, 0), dtype=dtype),
-      x0=jp.zeros(nx, dtype=dtype),
+  # Accumulate both adjacent stages at each knot before damping each
+  # state and control once. At T = 0 the two endpoint costs share x₀.
+  Q = jp.concatenate((hs[:, x, x], hf))
+  Q = Q.at[1:].add(hs[:, y, y]).at[0].add(hi[0])
+  q, r = _gradient(model, nx, nu)
+  problem = lqr.BlockTridiagonalLQR.create(
+      Q=Q + damping * jp.eye(nx, dtype=hs.dtype),
+      K=hs[:, u, x],
+      M=hs[:, u, u] + damping * jp.eye(nu, dtype=hs.dtype),
+      L=hs[:, u, y],
+      P=hs[:, x, y],
+      q=q,
+      r=r,
   )
   result = lqr.solve(problem)
-  return result.x[1:], result.u[1:, :nu]
+  return result.x, result.u
 
 
 class _Trial(NamedTuple):
