@@ -5,8 +5,7 @@ import jax.numpy as jp
 import numpy as np
 
 from mujodico import trajopt
-from mujodico.trajopt._src.impact.aula_config import AulaConfig
-from mujodico.trajopt._src.impact.gauss_newton_solver import _solve_lqr
+from mujodico.examples.trajopt.methods import impact_contact_implicit as impact
 
 
 class ImpactTrajOptTest(parameterized.TestCase):
@@ -45,14 +44,14 @@ class ImpactTrajOptTest(parameterized.TestCase):
     accumulate(xids[-1], terminal[0][0], terminal[1][0])
 
     model = jax.tree.map(jp.asarray, (initial, stages, terminal))
-    xs, us = jax.jit(_solve_lqr)(model, damping)
+    xs, us = jax.jit(impact._solve_lqr)(model, damping)
     np.testing.assert_allclose(
         np.r_[xs.ravel(), us.ravel()],
         np.linalg.solve(dense, -gradient), atol=1e-11, rtol=1e-11,
     )
 
   def test_stage_and_terminal_penalty_seeds(self):
-    solver = trajopt.ImpactTrajOpt(
+    solver = impact.ImpactTrajOpt(
         2, 1, 0,
         dynamics=lambda x, u, k, p: jp.zeros_like(x),
         local_cost=lambda x, u, xnext, k, p: (xnext[0] - 1)**2 / 2,
@@ -73,13 +72,13 @@ class ImpactTrajOptTest(parameterized.TestCase):
     self.assertEqual(info['iter'], 1)
 
   def test_records_initial_and_completed_outer_iterates(self):
-    solver = trajopt.ImpactTrajOpt(
+    solver = impact.ImpactTrajOpt(
         1, 1, 1,
         dynamics=lambda x, u, k, p: x + u,
         initial_equality_constraint=lambda x, p: x,
         local_cost=lambda x, u, xnext, k, p: jp.vdot(u, u) / 2,
         terminal_cost=lambda x, p: (x[0] - 2)**2 / 2,
-        config=AulaConfig(
+        config=impact.AulaConfig(
             max_outer_iters=3, outer_tol_h=1e-10, print_level=0,
         ),
     )
@@ -146,7 +145,7 @@ class ImpactTrajOptTest(parameterized.TestCase):
       error = x - params[1]
       return 50 * jp.vdot(error, error)
 
-    solver = trajopt.ImpactTrajOpt(
+    solver = impact.ImpactTrajOpt(
         horizon, 3, 6, dynamics=dynamics, local_cost=cost,
         terminal_cost=terminal_cost,
         initial_equality_constraint=lambda x, p: x - p[0],
@@ -165,7 +164,7 @@ class ImpactTrajOptTest(parameterized.TestCase):
         params, jp.linspace(start, goal, horizon + 1), jp.zeros((horizon, 6)),
     )
 
-    self.assertEqual(info['status'], trajopt.ImpactStatus.CONVERGED, info)
+    self.assertEqual(info['status'], impact.ImpactStatus.CONVERGED, info)
     np.testing.assert_allclose(xs[-1], goal, atol=2e-3)
     np.testing.assert_allclose(xs[0], start, atol=1e-5)
     predicted = jax.vmap(dynamics, in_axes=(0, 0, 0, None))(
