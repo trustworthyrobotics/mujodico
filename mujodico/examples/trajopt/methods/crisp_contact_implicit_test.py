@@ -8,12 +8,11 @@ import jax.numpy as jp
 import numpy as np
 from scipy import sparse
 
-from mujodico import trajopt
-from mujodico.trajopt._src.crisp import qp
+from mujodico.examples.trajopt.methods import crisp_contact_implicit as crisp
 
 
 def _simple_solver():
-  return trajopt.CrispTrajOpt(
+  return crisp.CrispTrajOpt(
       0, 1, 0,
       local_cost=lambda x, u, xnext, k, p: jp.zeros((), dtype=x.dtype),
       terminal_cost=lambda x, p: jp.sum((x - 2)**2),
@@ -23,15 +22,15 @@ def _simple_solver():
 class CrispDependencyTest(absltest.TestCase):
 
   def test_piqp_is_optional_until_solve(self):
-    with mock.patch.object(qp.importlib, 'import_module', side_effect=ImportError):
+    with mock.patch.object(crisp.importlib, 'import_module', side_effect=ImportError):
       solver = _simple_solver()
       with self.assertRaisesRegex(ImportError, 'pip install piqp'):
         solver.solve(None, np.zeros((1, 1)), np.empty((0, 0)))
 
   def test_failed_qp_keeps_original_iterate(self):
     with jax.enable_x64(), mock.patch.object(
-        qp.ElasticQP, 'solve', return_value=(None, 'PIQP_NUMERICS')
-    ), mock.patch.object(qp.ElasticQP, '__init__', return_value=None):
+        crisp.ElasticQP, 'solve', return_value=(None, 'PIQP_NUMERICS')
+    ), mock.patch.object(crisp.ElasticQP, '__init__', return_value=None):
       xs_init = np.ones((1, 1))
       xs, _, info = _simple_solver().solve(None, xs_init, np.empty((0, 0)))
     np.testing.assert_array_equal(xs, xs_init)
@@ -45,7 +44,7 @@ class CrispTrajOptTest(absltest.TestCase):
 
   def test_elastic_qp_signs_penalties_and_trust_region(self):
     # The objective is d²/2 + |d₀ - 1| + 3 max(d₁ + 1, 0).
-    solver = qp.ElasticQP()
+    solver = crisp.ElasticQP()
     H = sparse.eye(2, format='csc')
     A = sparse.csc_matrix([[1., 0.]])
     G = sparse.csc_matrix([[0., -1.]])
@@ -72,7 +71,7 @@ class CrispTrajOptTest(absltest.TestCase):
 
   def test_fixed_and_one_sided_bounds_from_infeasible_guess(self):
     with jax.enable_x64():
-      solver = trajopt.CrispTrajOpt(
+      solver = crisp.CrispTrajOpt(
           0, 2, 0,
           local_cost=lambda x, u, xnext, k, p: jp.zeros((), dtype=x.dtype),
           terminal_cost=lambda x, p: jp.sum((x - p)**2),
@@ -86,7 +85,7 @@ class CrispTrajOptTest(absltest.TestCase):
 
   def test_negative_objective_curvature(self):
     with jax.enable_x64():
-      solver = trajopt.CrispTrajOpt(
+      solver = crisp.CrispTrajOpt(
           0, 2, 0,
           local_cost=lambda x, u, xnext, k, p: jp.zeros((), dtype=x.dtype),
           terminal_cost=lambda x, p: x[0] * x[1],
@@ -124,7 +123,7 @@ class CrispTrajOptTest(absltest.TestCase):
                              -forces[pairs[0]] * forces[pairs[1]]))
 
     with jax.enable_x64():
-      solver = trajopt.CrispTrajOpt(
+      solver = crisp.CrispTrajOpt(
           horizon, 3, 6,
           local_cost=lambda x, u, xnext, k, p: 0.001 * jp.vdot(u[2:], u[2:]),
           terminal_cost=lambda x, p: 100 * jp.vdot(x - p, x - p),
