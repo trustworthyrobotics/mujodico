@@ -41,57 +41,11 @@ from dataclasses import dataclass, replace
 import jax
 import jax.numpy as jp
 
+from mujodico.trajopt._src.lqr import affine_scan
+
 
 def _matvec(matrix, vector):
   return jax.vmap(jp.matmul)(matrix, vector)
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class _AffineScanCache:
-  """
-  The affine scan starting from x₋₁ = 0, and recursion
-    xₖ = Dₖ xₖ₋₁ + dₖ    k=0,...,N,
-  can be reduced by one level to
-    x₂ⱼ₊₁ = (D₂ⱼ₊₁ D₂ⱼ) x₂ⱼ₋₁ + (D₂ⱼ₊₁ d₂ⱼ + d₂ⱼ₊₁)  j=0,...,⌊N/2⌋.
-
-  `reduction` stores D₂ⱼ₊₁ for constructing the reduced RHS.
-  `expansion` stores D₂ⱼ, used to reconstruct x₂ⱼ = D₂ⱼ x₂ⱼ₋₁ + d₂ⱼ.
-  """
-
-  reduction: jax.Array
-  expansion: jax.Array
-  child: '_AffineScanCache | None'
-
-
-def _build_affine_scan(matrices):
-  n = matrices.shape[0]
-  if n < 2:
-    return None
-  reduction = matrices[1::2]
-  pairs = reduction @ matrices[: 2*(n//2) : 2]  # D₂ⱼ₊₁ D₂ⱼ
-  return _AffineScanCache(
-      reduction=reduction,
-      expansion=matrices[::2],
-      child=_build_affine_scan(pairs),
-  )
-
-
-def _apply_affine_scan(cache, rhs):
-  if cache is None:
-    return rhs
-  n = rhs.shape[0]
-  pairs = (
-      _matvec(cache.reduction, rhs[: 2*(n//2) : 2]) + rhs[1::2]
-  )  # D₂ⱼ₊₁ d₂ⱼ + d₂ⱼ₊₁
-  odd = _apply_affine_scan(
-      cache.child, pairs
-  )  # x₂ⱼ₊₁ = (D₂ⱼ₊₁ D₂ⱼ) x₂ⱼ₋₁ + (D₂ⱼ₊₁ d₂ⱼ + d₂ⱼ₊₁)
-  odd_padded = jp.concatenate([jp.zeros_like(rhs[:1]), odd])  # prepend x₋₁ = 0
-  even = (
-      _matvec(cache.expansion, odd_padded[: cache.expansion.shape[0]]) + rhs[::2]
-  )  # x₂ⱼ = D₂ⱼ x₂ⱼ₋₁ + d₂ⱼ
-  return jp.empty_like(rhs).at[1::2].set(odd).at[::2].set(even)
 
 
 @jax.tree_util.register_dataclass
@@ -105,8 +59,8 @@ class _MatrixCache:
   forward_lu: tuple[jax.Array, jax.Array]
   D: jax.Array
   DT_Vnext: jax.Array
-  backward_scan: _AffineScanCache | None
-  forward_scan: _AffineScanCache | None
+  backward_scan: affine_scan.AffineScanCache | None
+  forward_scan: affine_scan.AffineScanCache | None
 
 
 @jax.tree_util.register_dataclass
@@ -284,8 +238,8 @@ def _build_matrix_cache(prob: EqualityConstrainedLQR) -> _MatrixCache:
       D=D,
       DT_Vnext=DT @ V[1:],
       # Constant endpoint maps encode v[T] = q[T] and x[0] = x0.
-      backward_scan=_build_affine_scan(jp.concatenate((DT, zero))[::-1]),
-      forward_scan=_build_affine_scan(jp.concatenate((zero, D))),
+      backward_scan=affine_scan.build(jp.concatenate((DT, zero))[::-1]),
+      forward_scan=affine_scan.build(jp.concatenate((zero, D))),
   )
 
 
@@ -308,7 +262,7 @@ def _solve_rhs(prob: EqualityConstrainedLQR) -> EqualityConstrainedLQR:
   # bₖ = cₖ - [Bₖ 0] Mₖ⁻¹ fₖ
   b = prob.c - _matvec(prob.B, Minv_f[:, :nu])
   # vₖ = Dₖᵀ vₖ₊₁ + pₖ + Dₖᵀ Vₖ₊₁ bₖ
-  v = _apply_affine_scan(
+  v = affine_scan.apply(
       cache.backward_scan,
       jp.concatenate((p + _matvec(cache.DT_Vnext, b), prob.q[-1:]))[::-1],
   )[::-1]
@@ -319,7 +273,7 @@ def _solve_rhs(prob: EqualityConstrainedLQR) -> EqualityConstrainedLQR:
       b - _matvec(cache.C, v[1:]),
   )
   # xₖ₊₁ = Dₖ xₖ + dₖ
-  x = _apply_affine_scan(
+  x = affine_scan.apply(
       cache.forward_scan,
       jp.concatenate((prob.x0[None], d)),
   )
