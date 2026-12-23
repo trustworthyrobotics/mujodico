@@ -577,16 +577,15 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False) -> Data:
   d = fwd_acceleration(m, d)
 
   if d._impl.efc_J.size == 0:  # pyrefly: ignore[missing-attribute]
+    d = constraint.capstan_refresh_tref(m, d)
     d = d.replace(qacc=d.qacc_smooth)
-    return d
-
-  if support.contact_approx(m) not in _SOLVE_FUNC:
-    raise NotImplementedError(
-        f'solver for {support.contact_approx(m).value} contact '
-        'approximation not implemented.'
-    )
-  solve_func = _SOLVE_FUNC[support.contact_approx(m)]
-  d = named_scope(solve_func)(m, d)
+  else:
+    approx = support.contact_approx(m)
+    if approx not in _SOLVE_FUNC:
+      raise NotImplementedError(
+          f'solver for {approx.value} contact approximation not implemented.'
+      )
+    d = named_scope(_SOLVE_FUNC[approx])(m, d)
 
   if not skip_sensor:
     d = sensor.sensor_acc(m, d)
