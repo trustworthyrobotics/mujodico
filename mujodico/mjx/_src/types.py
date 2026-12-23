@@ -92,7 +92,7 @@ class EnableBit(enum.IntFlag):
   """
 
   INVDISCRETE = mujoco.mjtEnableBit.mjENBL_INVDISCRETE
-  # unsupported: OVERRIDE, ENERGY, FWDINV, ISLAND, DIAGEXACT, SPECULATIVE
+  # unsupported: OVERRIDE, ENERGY, FWDINV, ISLAND, DIAGEXACT, SPECULATIVE, PRIMALNOSLIP
   SLEEP = mujoco.mjtEnableBit.mjENBL_SLEEP
   IPC = mujoco.mjtEnableBit.mjENBL_IPC
 
@@ -274,6 +274,20 @@ class TendonType(enum.IntEnum):
   SPATIAL = mujoco.mjtTendon.mjTENDON_SPATIAL  # pyrefly: ignore[bad-assignment]
 
 
+class TendonRef(enum.IntEnum):
+  """Tension reference rule for frictional tendons.
+
+  Attributes:
+    MEAN: free-length-weighted mean of segment tensions
+    FIRST: first segment tension
+    LAST: last segment tension
+  """
+
+  MEAN = mujoco.mjtTendonRef.mjTENREF_MEAN  # pyrefly: ignore[bad-assignment]
+  FIRST = mujoco.mjtTendonRef.mjTENREF_FIRST  # pyrefly: ignore[bad-assignment]
+  LAST = mujoco.mjtTendonRef.mjTENREF_LAST  # pyrefly: ignore[bad-assignment]
+
+
 class WrapType(enum.IntEnum):
   """Type of tendon wrap object.
 
@@ -379,6 +393,7 @@ class ConstraintType(enum.IntEnum):
   CONTACT_FRICTIONLESS = mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS  # pyrefly: ignore[bad-assignment]
   CONTACT_PYRAMIDAL = mujoco.mjtConstraint.mjCNSTR_CONTACT_PYRAMIDAL  # pyrefly: ignore[bad-assignment]
   CONTACT_ELLIPTIC = mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC  # pyrefly: ignore[bad-assignment]
+  FRICTION_CAPSTAN = mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN  # pyrefly: ignore[bad-assignment]
 
 
 class CamLightType(enum.IntEnum):
@@ -579,6 +594,13 @@ class ModelJAX(PyTreeNode):
   mesh_convex: Tuple[ConvexMesh, ...]
   tendon_hasfrictionloss: np.ndarray
   tendon_iscable: np.ndarray
+  ncap: int
+  tendon_tensionref: np.ndarray
+  tendon_capadr: np.ndarray
+  tendon_capnum: np.ndarray
+  cap_tendonid: np.ndarray
+  cap_wrapid: np.ndarray
+  wrap_capstan: jax.Array
   wrap_inside_maxiter: int
   wrap_inside_tolerance: float
   wrap_inside_z_init: float
@@ -774,12 +796,12 @@ class Model(PyTreeNode):
   geom_friction: jax.Array
   geom_margin: jax.Array
   geom_gap: jax.Array
-  geom_fluid: np.ndarray
+  geom_fluid: jax.Array
   geom_rgba: jax.Array
   site_type: np.ndarray
   site_bodyid: np.ndarray
   site_sameframe: np.ndarray
-  site_size: np.ndarray
+  site_size: jax.Array
   site_pos: jax.Array
   site_quat: jax.Array
   cam_mode: np.ndarray
@@ -792,7 +814,7 @@ class Model(PyTreeNode):
   cam_mat0: jax.Array
   cam_fovy: jax.Array
   cam_resolution: np.ndarray
-  cam_sensorsize: np.ndarray
+  cam_sensorsize: jax.Array
   cam_intrinsic: jax.Array
   light_mode: np.ndarray
   light_type: jax.Array
@@ -895,7 +917,7 @@ class Model(PyTreeNode):
   tendon_invweight0: jax.Array
   wrap_type: np.ndarray
   wrap_objid: np.ndarray
-  wrap_prm: np.ndarray
+  wrap_prm: jax.Array
   actuator_trntype: np.ndarray
   actuator_dyntype: np.ndarray
   actuator_gaintype: np.ndarray
@@ -928,7 +950,7 @@ class Model(PyTreeNode):
   sensor_intprm: np.ndarray
   sensor_dim: np.ndarray
   sensor_adr: np.ndarray
-  sensor_cutoff: np.ndarray
+  sensor_cutoff: jax.Array
   text_adr: np.ndarray
   text_size: np.ndarray
   text_data: bytes
@@ -1051,8 +1073,12 @@ class DataJAX(PyTreeNode):
   ten_wrapadr: jax.Array
   ten_wrapnum: jax.Array
   ten_J: jax.Array  # pylint:disable=invalid-name
+  ten_Jslip: jax.Array  # pylint:disable=invalid-name
   wrap_obj: jax.Array
   wrap_xpos: jax.Array
+  cap_beta: jax.Array
+  cap_weight: jax.Array
+  ten_tref: jax.Array
   actuator_moment: jax.Array
   crb: jax.Array
   M: jax.Array  # pylint:disable=invalid-name
